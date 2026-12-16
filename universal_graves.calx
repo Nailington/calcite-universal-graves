@@ -1,5 +1,5 @@
-import calcite.{AbiError, BlockPos, GlobalCtx, Inventory, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, Uuid, VIRTUAL_KIND_FAKE_ENTITY, Vec3, VirtualObject, World}
-import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, save}
+import calcite.{AbiError, BlockPos, GlobalCtx, Inventory, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, Uuid, VIRTUAL_KIND_FAKE_ENTITY, Vec3, VirtualObject, World}
+import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, save, session}
 import calcite.kit.{CommandInput, Delivery, Event, Nbt, Part, Text, To, arg_spec, arg_text, arg_value, command_spec, from_bytes, is_command, parser_of, reply, tell, to_bytes}
 import std.nbt.{Tag}
 
@@ -7,7 +7,7 @@ import std.nbt.{Tag}
 // barrier blocks with a head and text shown above them, protected for the owner for a while, and
 // taken back by clicking them.
 
-@plugin(id: "universal_graves", name: "Universal Graves", version: "0.3.0")
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.4.0")
 pub struct UniversalGraves {
     use_graves: UseGraves
     open_others: OpenOthers
@@ -22,6 +22,9 @@ pub struct UniversalGraves {
     died: Died
     used: Used
     broken: Broken
+    viewing: Viewing
+    menu_clicked: MenuClicked
+    menu_closed: MenuClosed
     commands: Commands
 }
 
@@ -408,7 +411,12 @@ pub fn used(ctx: RegionCtx, event: Event) ! AbiError {
     let cfg = try Config.get(ctx)
     let now = try ctx.server_tick()
     if not (try may_open(ctx, player, index.graves[i].copy(), cfg, now)) { return }
-    if not cfg.shift_click_takes_items { return }
+    // As the original: a sneak-click takes everything, a click opens the grave's menu.
+    if not (cfg.shift_click_takes_items and (try sneaking(ctx, player))) {
+        let world_name = try ctx.world_name(world)
+        try open_menu(ctx, player, world_name, index.graves[i].copy(), 0)
+        return
+    }
     let left = try take(ctx, player, mut index.graves[i])
     let world_name = try ctx.world_name(world)
     if left == 0 {
@@ -594,11 +602,252 @@ pub fn refreshed(ctx: RegionCtx, m: Refresh) ! AbiError {
 
 // Compass upkeep never stops the rest of a refresh from saving.
 fn compasses(ctx: RegionCtx, player: Player, world_name: String, index: Index) {
+    if let err(e) = refresh_menu(ctx, player) {
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, "refreshing the menu failed: {e.name()}") {}
+    }
     if let err(e) = give_compass(ctx, player, world_name.copy(), index) {
         if let err(_) = ctx.log(LOG_LEVEL_WARN, "giving the compass failed: {e.name()}") {}
     }
     if let err(e) = drop_stale_compasses(ctx, player, world_name, index) {
         if let err(_) = ctx.log(LOG_LEVEL_WARN, "compass upkeep failed: {e.name()}") {}
+    }
+}
+
+// --- the grave menu --------------------------------------------------------------------------
+
+// The original's grave menu: five rows, four of the grave's items a page and a bar below. Its
+// icons are player heads with the original's textures, as its vanilla clients see them.
+const PAGE_SIZE: i32 = 36
+const TEX_REMOVE_PROTECTION: str = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvODE5OWI1ZWUzMjBlNzk5N2Q5MWJiNWY4NjY1ZjNkMzJhZTQ5MjBlMDNjNmIzZDliN2VlY2E2OTcxMTk5OTcifX19"
+const TEX_BREAK_GRAVE: str = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvZGQ3NGQyOGQwOTdlNTNkYjExMTJlMzkwYTdkNGZmODJkZjcxODg2NmFlYThmMTY1MGQ5NDY2NTdhOTM2OTY5OSJ9fX0"
+const TEX_QUICK_PICKUP: str = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvZDVjNmRjMmJiZjUxYzM2Y2ZjNzcxNDU4NWE2YTU2ODNlZjJiMTRkNDdkOGZmNzE0NjU0YTg5M2Y1ZGE2MjIifX19"
+const TEX_NEXT_PAGE: str = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvYzg2MTg1YjFkNTE5YWRlNTg1ZjE4NGMzNGYzZjNlMjBiYjY0MWRlYjg3OWU4MTM3OGU0ZWFmMjA5Mjg3In19fQ"
+const TEX_NEXT_PAGE_BLOCKED: str = "ewogICJ0aW1lc3RhbXAiIDogMTY0MDYxNjExMDQ4OCwKICAicHJvZmlsZUlkIiA6ICIxZjEyNTNhYTVkYTQ0ZjU5YWU1YWI1NmFhZjRlNTYxNyIsCiAgInByb2ZpbGVOYW1lIiA6ICJOb3RNaUt5IiwKICAic2lnbmF0dXJlUmVxdWlyZWQiIDogdHJ1ZSwKICAidGV4dHVyZXMiIDogewogICAgIlNLSU4iIDogewogICAgICAidXJsIiA6ICJodHRwOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlLzdlNTc3MjBhNDg3OGM4YmNhYjBlOWM5YzQ3ZDllNTUxMjhjY2Q3N2JhMzQ0NWE1NGE5MWUzZTFlMWEyNzM1NmUiLAogICAgICAibWV0YWRhdGEiIDogewogICAgICAgICJtb2RlbCIgOiAic2xpbSIKICAgICAgfQogICAgfQogIH0KfQ=="
+const TEX_PREVIOUS_PAGE: str = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvMzEwODI5OGZmMmIyNjk1MWQ2ODNlNWFkZTQ2YTQyZTkwYzJmN2M3ZGQ0MWJhYTkwOGJjNTg1MmY4YzMyZTU4MyJ9fX0"
+const TEX_PREVIOUS_PAGE_BLOCKED: str = "ewogICJ0aW1lc3RhbXAiIDogMTY0MDYxNjE5MjE0MiwKICAicHJvZmlsZUlkIiA6ICJmMjc0YzRkNjI1MDQ0ZTQxOGVmYmYwNmM3NWIyMDIxMyIsCiAgInByb2ZpbGVOYW1lIiA6ICJIeXBpZ3NlbCIsCiAgInNpZ25hdHVyZVJlcXVpcmVkIiA6IHRydWUsCiAgInRleHR1cmVzIiA6IHsKICAgICJTS0lOIiA6IHsKICAgICAgInVybCIgOiAiaHR0cDovL3RleHR1cmVzLm1pbmVjcmFmdC5uZXQvdGV4dHVyZS81MDgyMGY3NmUzZTA0MWM3NWY3NmQwZjMwMTIzMmJkZjQ4MzIxYjUzNGZlNmE4NTljY2I4NzNkMjk4MWE5NjIzIiwKICAgICAgIm1ldGFkYXRhIiA6IHsKICAgICAgICAibW9kZWwiIDogInNsaW0iCiAgICAgIH0KICAgIH0KICB9Cn0="
+
+// The grave menu a player has open: its handle, the grave's world and ID, the page shown, and the
+// tick its protection or breaking button was first clicked, 0 if it wasn't.
+@session(per: Owner.Player)
+pub struct Viewing {
+    pub menu: u64 = 0
+    pub world: String = String()
+    pub grave: i64 = 0
+    pub page: i32 = 0
+    pub confirm: i64 = 0
+}
+
+fn text_tag(ctx: RegionCtx, markup: String) -> Tag ! AbiError {
+    return try from_bytes(try Text.parse(markup.copy()).component(ctx))
+}
+
+// `markup` as an item's name or lore line, which isn't italic as names and lore are by default.
+fn upright(ctx: RegionCtx, markup: String) -> Tag ! AbiError {
+    let t = try text_tag(ctx, markup)
+    var m = LinkedMap<String, Tag>()
+    if let Tag.Compound(c) = t {
+        m = c.copy()
+    } else if let Tag.String(plain) = t {
+        m.insert(String("text"), Tag.String(plain.copy()))
+    }
+    m.insert(String("italic"), Tag.Byte(0))
+    return Tag.Compound(m)
+}
+
+// An icon for the menu: `item`, named, with lore, its tooltip hidden where it has no name, and a
+// player head's texture where given.
+fn icon(ctx: RegionCtx, item: str, name: String, lore: List<String>, texture: str) -> List<u8> ! AbiError {
+    var components = LinkedMap<String, Tag>()
+    if name.is_empty() {
+        var display = LinkedMap<String, Tag>()
+        display.insert(String("hide_tooltip"), Tag.Byte(1))
+        components.insert(String("minecraft:tooltip_display"), Tag.Compound(display))
+    } else {
+        components.insert(String("minecraft:custom_name"), try upright(ctx, name.copy()))
+    }
+    if not lore.is_empty() {
+        var lines = List<Tag>()
+        for l in lore { lines.push(try upright(ctx, l.copy())) }
+        components.insert(String("minecraft:lore"), Tag.List(lines))
+    }
+    if not texture.is_empty() {
+        var property = LinkedMap<String, Tag>()
+        property.insert(String("name"), Tag.String(String("textures")))
+        property.insert(String("value"), Tag.String(String(texture)))
+        var profile = LinkedMap<String, Tag>()
+        profile.insert(String("properties"), Tag.List([Tag.Compound(property)]))
+        components.insert(String("minecraft:profile"), Tag.Compound(profile))
+    }
+    let id = try ctx.id_resolve(REGISTRY_ITEM, String(item))
+    return try ctx.item_make(id, 1, to_bytes(Tag.Compound(components)))
+}
+
+// The original's grave info lines: where, what's in it, its protection and breaking.
+fn info_lines(g: Placed, world_name: String, left: i64) -> (String, List<String>) {
+    let protection = if left == 0 { String("<blue>Not protected!") } else if left < 0 { String("<blue>Protected for <white>∞") } else { "<blue>Protected for <white>{formatted(left)}" }
+    return ("{position(g.pos)} <gray>({world_title(world_name)})", ["<gray>Items: <white>{g.stacks.len()}</white> XP: <white>0", protection, String("<red>Breaks in <white>∞")])
+}
+
+fn find_grave(index: Index, id: i64) -> usize? {
+    for i in 0..index.graves.len() {
+        if index.graves[i].id == id { return some(i) }
+    }
+    return none
+}
+
+// Fills the menu `v` names with grave `g`'s page and the bar, as the original's `updateDisplay`.
+fn render(ctx: RegionCtx, v: Viewing, g: Placed, world_name: String, now: i64, cfg: Config) ! AbiError {
+    let menu = Inventory { raw: v.menu }
+    let first = v.page * PAGE_SIZE
+    for n in 0..PAGE_SIZE {
+        let at = first + n
+        let item = if at < i32.wrap(g.stacks.len()) { to_bytes(g.stacks[usize.wrap(at)].item) } else { List<u8>() }
+        try ctx.inventory_set(menu, u32.wrap(n), item)
+    }
+    let left = protection_left(g, now, cfg.non_owner_protection_time)
+    let (title, lore) = info_lines(g, world_name, left)
+    let filler = try icon(ctx, "minecraft:white_stained_glass_pane", String(), [], "")
+    let confirming = v.confirm != 0 and now - v.confirm <= 5 * TICKS_PER_SECOND
+    let warn: List<String> = if confirming { [String("<dark_red><bold>You can't reverse this action!"), String(), String("<white>Click again to confirm")] } else { [] }
+    let action = if left != 0 { try icon(ctx, "minecraft:player_head", String("<red>Remove Protection"), warn, TEX_REMOVE_PROTECTION) } else { try icon(ctx, "minecraft:player_head", String("<red>Break Grave"), warn, TEX_BREAK_GRAVE) }
+    let pages = (i32.wrap(g.stacks.len()) + PAGE_SIZE - 1) / PAGE_SIZE
+    let previous = if v.page > 0 { try icon(ctx, "minecraft:player_head", String("Previous Page"), [], TEX_PREVIOUS_PAGE) } else { try icon(ctx, "minecraft:player_head", String("<dark_gray>Previous Page"), [], TEX_PREVIOUS_PAGE_BLOCKED) }
+    let next = if v.page + 1 < pages { try icon(ctx, "minecraft:player_head", String("Next Page"), [], TEX_NEXT_PAGE) } else { try icon(ctx, "minecraft:player_head", String("<dark_gray>Next Page"), [], TEX_NEXT_PAGE_BLOCKED) }
+    let bar: List<List<u8>> = [try icon(ctx, "minecraft:oak_sign", title, lore, ""), filler.copy(), action, try icon(ctx, "minecraft:player_head", String("<red>Take All Items"), [], TEX_QUICK_PICKUP), filler.copy(), previous, filler.copy(), next, filler]
+    for n in 0usize..9 {
+        try ctx.inventory_set(menu, u32.wrap(PAGE_SIZE) + u32.wrap(n), bar[n].copy())
+    }
+}
+
+// Opens grave `g`'s menu for `player`, as the original's `openUi`, titled `{player}'s grave`.
+fn open_menu(ctx: RegionCtx, player: Player, world_name: String, g: Placed, page: i32) ! AbiError {
+    let kind = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x5"))
+    let title = try Text.parse("{g.owner_name}'s grave").component(ctx)
+    let menu = try ctx.inventory_open_virtual(player, kind, title)
+    let v = Viewing { menu: menu.raw, world: world_name.copy(), grave: g.id, page: page }
+    try v.put(ctx, player)
+    let cfg = try Config.get(ctx)
+    try render(ctx, v, g, world_name, try ctx.server_tick(), cfg)
+}
+
+// The first empty slot of a player's hotbar and main inventory.
+fn free_slot(ctx: RegionCtx, inventory: Inventory) -> u32? ! AbiError {
+    for slot in 0u32..36u32 {
+        if (try ctx.inventory_get(inventory, slot)).is_empty() { return some(slot) }
+    }
+    return none
+}
+
+// A click in a grave's menu. None moves items as a chest would: a click on one of the grave's
+// items moves it into the player's inventory, and the bar's buttons do as the original's do.
+@on("inventory_click", priority: Priority.Early)
+pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let Tag.Long(raw) = e.fields["inventory"] else return
+    var v = try Viewing.of(ctx, player)
+    if v.menu == 0 or u64.wrap(raw) != v.menu { return }
+    let Tag.Int(slot) = e.fields["slot"] else return
+    let Tag.Int(action) = e.fields["action"] else return
+    // Clicks in the player's own inventory move their own items, but none that could reach the
+    // grave: a shift-click, a drag or a double-click.
+    if slot >= PAGE_SIZE + 9 and action != 1 and action != 5 and action != 6 { return }
+    try Event.cancel(ctx, true)
+    if slot < 0 or slot >= PAGE_SIZE + 9 { return }
+    let world = try ctx.world_by_name(v.world.copy())
+    var index = try Index.of(ctx, world)
+    let i = find_grave(index, v.grave) else {
+        try ctx.inventory_close(Inventory { raw: v.menu })
+        return
+    }
+    let cfg = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    if not (try may_open(ctx, player, index.graves[i].copy(), cfg, now)) {
+        try ctx.inventory_close(Inventory { raw: v.menu })
+        return
+    }
+    if slot < PAGE_SIZE {
+        // One of the grave's items, into the player's inventory.
+        let at = v.page * PAGE_SIZE + slot
+        if at >= i32.wrap(index.graves[i].stacks.len()) { return }
+        let bag = try ctx.player_inventory(player)
+        let free = try free_slot(ctx, bag) else return
+        let stack = index.graves[i].stacks.remove(usize.wrap(at))
+        try ctx.inventory_set(bag, free, to_bytes(stack.item))
+    } else {
+        let button = slot - PAGE_SIZE
+        if button == 2 {
+            // Remove Protection, or Break Grave once it has none, each clicked twice in 5 seconds.
+            if v.confirm == 0 or now - v.confirm > 5 * TICKS_PER_SECOND {
+                v.confirm = now
+            } else if protection_left(index.graves[i], now, cfg.non_owner_protection_time) != 0 {
+                index.graves[i].protection = false
+                index.graves[i].shown = 0
+                v.confirm = 0
+            } else {
+                let world_name = try ctx.world_name(world)
+                try destroy(ctx, world, world_name, mut index, i, some(player), true)
+                try index.put(ctx, world)
+                try ctx.inventory_close(Inventory { raw: v.menu })
+                return
+            }
+        } else if button == 3 {
+            // Take All Items.
+            _ = try take(ctx, player, mut index.graves[i])
+        } else if button == 5 and v.page > 0 {
+            v.page -= 1
+        } else if button == 7 and (v.page + 1) * PAGE_SIZE < i32.wrap(index.graves[i].stacks.len()) {
+            v.page += 1
+        } else {
+            return
+        }
+    }
+    let world_name = try ctx.world_name(world)
+    if index.graves[i].stacks.is_empty() {
+        try destroy(ctx, world, world_name, mut index, i, some(player), false)
+        try index.put(ctx, world)
+        try ctx.inventory_close(Inventory { raw: v.menu })
+        return
+    }
+    let pages = (i32.wrap(index.graves[i].stacks.len()) + PAGE_SIZE - 1) / PAGE_SIZE
+    if v.page >= pages { v.page = pages - 1 }
+    try index.put(ctx, world)
+    try v.put(ctx, player)
+    try render(ctx, v, index.graves[i].copy(), world_name, now, cfg)
+}
+
+@on("container_close")
+pub fn menu_closed(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let Tag.Long(raw) = e.fields["inventory"] else return
+    let v = try Viewing.of(ctx, player)
+    if v.menu != u64.wrap(raw) { return }
+    try Viewing {}.put(ctx, player)
+}
+
+// Once a second, as the original's menu does: the open menu shown again with its grave as it is
+// now, closed once the grave's gone or the player may no longer open it.
+fn refresh_menu(ctx: RegionCtx, player: Player) ! AbiError {
+    var v = try Viewing.of(ctx, player)
+    if v.menu == 0 { return }
+    let world = try ctx.world_by_name(v.world.copy())
+    let index = try Index.of(ctx, world)
+    let cfg = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    let i = find_grave(index, v.grave) else {
+        if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
+        return
+    }
+    if not (try may_open(ctx, player, index.graves[i].copy(), cfg, now)) {
+        if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
+        return
+    }
+    if v.confirm != 0 and now - v.confirm > 5 * TICKS_PER_SECOND {
+        v.confirm = 0
+        try v.put(ctx, player)
+    }
+    let world_name = try ctx.world_name(world)
+    if let err(_) = render(ctx, v, index.graves[i].copy(), world_name, now, cfg) {
+        try Viewing {}.put(ctx, player)
     }
 }
 
