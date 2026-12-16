@@ -1,18 +1,28 @@
 import calcite.{AbiError, BlockPos, GlobalCtx, Player, RegionCtx, World}
-import calcite.attrs.{Owner, Priority, nbt, on, permission, plugin, save}
+import calcite.attrs.{Owner, Priority, config, nbt, on, permission, plugin, save}
 import calcite.kit.{CommandInput, Event, Nbt, Part, Text, command_spec, is_command, reply, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "universal_graves", name: "Universal Graves", version: "0.1.0")
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.2.0")
 pub struct UniversalGraves {
     use_graves: UseGraves
-    saved: Saved
+    config: Config
+    legacy: Saved
+    index: Index
     died: Died
     commands: Commands
 }
 
 @permission("universal_graves.use")
 pub struct UseGraves {}
+
+// As the original's `protection` settings: how long, in seconds of server time, only the owner may
+// take a grave's items, or -1 for always.
+@config
+pub struct Config {
+    pub non_owner_protection_time: i32 = 900
+    pub max_graves_per_player: i32 = 16
+}
 
 pub struct Stack {
     pub item: Tag
@@ -31,6 +41,7 @@ impl Nbt for Stack {
     }
 }
 
+// 0.1's grave, kept in its owner's record. Read once to move it into its world's index.
 @nbt
 pub struct Grave {
     pub world: String
@@ -43,6 +54,36 @@ pub struct Saved {
     pub graves: List<Grave> = []
 }
 
+// A grave in its world's index: whose it is, where, what it holds, and the server tick it was made.
+@nbt
+pub struct Placed {
+    pub owner_most: u64
+    pub owner_least: u64
+    pub owner_name: String
+    pub pos: BlockPos
+    pub stacks: List<Stack>
+    pub created: i64
+}
+
+@save(per: Owner.World)
+pub struct Index {
+    pub graves: List<Placed> = []
+}
+
+const TICKS_PER_SECOND: i64 = 20
+
+fn owns(g: Placed, most: u64, least: u64) -> bool {
+    return g.owner_most == most and g.owner_least == least
+}
+
+// Seconds of protection left on `g` at tick `now`: 0 once anyone may take it, -1 for always.
+fn protection_left(g: Placed, now: i64, seconds: i32) -> i64 {
+    if seconds < 0 { return -1 }
+    let left = g.created + i64(seconds) * TICKS_PER_SECOND - now
+    if left <= 0 { return 0 }
+    return (left + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND
+}
+
 @on("player_death", priority: Priority.Late)
 pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     let player = event.player("player") else return
@@ -50,61 +91,145 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     let stacks = event.get<List<Stack>>("drops") else return
     if stacks.is_empty() { return }
     if not (try UseGraves.check(ctx, player)) { return }
-    var saved = try Saved.of(ctx, player)
-    if saved.graves.len() >= 16 { return }
+    let cfg = try Config.get(ctx)
     let at = try ctx.player_location(player)
-    let world = try ctx.world_name(World { raw: at.world })
-    saved.graves.push(Grave { world: world, pos: pos, stacks: stacks })
-    try saved.put(ctx, player)
+    let world = World { raw: at.world }
+    let id = try ctx.player_uuid(player)
+    var index = try Index.of(ctx, world)
+    var count = 0
+    for g in index.graves {
+        if owns(g, id.most, id.least) { count += 1 }
+    }
+    if cfg.max_graves_per_player >= 0 and count >= cfg.max_graves_per_player { return }
+    let name = try ctx.player_name(player)
+    index.graves.push(Placed { owner_most: id.most, owner_least: id.least, owner_name: name, pos: pos, stacks: stacks, created: try ctx.server_tick() })
+    try index.put(ctx, world)
     try ctx.event_set_field("drops", to_bytes(Tag.List([])))
 }
 
-fn run(ctx: RegionCtx, player: Player, list: bool) ! AbiError {
-    var saved = try Saved.of(ctx, player)
-    if saved.graves.is_empty() {
-        try reply(ctx, Text.plain("You have no graves."), false)
-        return
-    }
-    let at = try ctx.player_location(player)
-    let world = try ctx.world_name(World { raw: at.world })
-    var message = String("Your graves (use /grave within 5 blocks):")
-    for index in 0..saved.graves.len() {
-        let grave = saved.graves[index].copy()
-        let pos = grave.pos
-        if list {
-            message.push_str("\n{grave.world} {pos.x} {pos.y} {pos.z} ({grave.stacks.len()} stacks)")
+// Moves a 0.1 player's graves into their worlds' indexes, as if made now, where that world is the
+// one they're in; graves in other worlds wait until they're there.
+fn migrate(ctx: RegionCtx, player: Player, world: World, world_name: String) ! AbiError {
+    var legacy = try Saved.of(ctx, player)
+    if legacy.graves.is_empty() { return }
+    let id = try ctx.player_uuid(player)
+    let name = try ctx.player_name(player)
+    var index = try Index.of(ctx, world)
+    var kept = List<Grave>()
+    let now = try ctx.server_tick()
+    for g in legacy.graves {
+        if g.world != world_name {
+            kept.push(g.copy())
             continue
         }
-        if grave.world != world { continue }
-        let dx = at.x - f64(pos.x) - 0.5
-        let dy = at.y - f64(pos.y) - 0.5
-        let dz = at.z - f64(pos.z) - 0.5
-        if dx * dx + dy * dy + dz * dz > 25.0 { continue }
-        let inventory = try ctx.player_inventory(player)
-        var remaining = grave.stacks.len()
-        for slot in 0u32..36u32 {
-            if remaining == 0 { break }
-            if not (try ctx.inventory_get(inventory, slot)).is_empty() { continue }
-            remaining -= 1
-            try ctx.inventory_set(inventory, slot, to_bytes(grave.stacks[remaining].item))
-        }
-        if remaining == grave.stacks.len() {
-            try reply(ctx, Text.plain("Free an inventory slot and use /grave again."), true)
-            return
-        }
-        if remaining == 0 {
-            _ = saved.graves.remove(index)
-        } else {
-            saved.graves[index].stacks = grave.stacks[0..remaining].copy()
-        }
-        try saved.put(ctx, player)
-        try reply(ctx, Text.plain("Recovered {grave.stacks.len() - remaining} stacks. {remaining} left in this grave."), false)
+        index.graves.push(Placed { owner_most: id.most, owner_least: id.least, owner_name: name.copy(), pos: g.pos, stacks: g.stacks.copy(), created: now })
+    }
+    legacy.graves = kept
+    try index.put(ctx, world)
+    try legacy.put(ctx, player)
+}
+
+fn near(x: f64, y: f64, z: f64, pos: BlockPos) -> bool {
+    let dx = x - f64(pos.x) - 0.5
+    let dy = y - f64(pos.y) - 0.5
+    let dz = z - f64(pos.z) - 0.5
+    return dx * dx + dy * dy + dz * dz <= 25.0
+}
+
+fn list(ctx: RegionCtx, player: Player, world: World, world_name: String) ! AbiError {
+    let id = try ctx.player_uuid(player)
+    let index = try Index.of(ctx, world)
+    let cfg = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    var lines = List<String>()
+    for g in index.graves {
+        if not owns(g, id.most, id.least) { continue }
+        let left = protection_left(g, now, cfg.non_owner_protection_time)
+        let state = if left < 0 { String("protected") } else if left == 0 { String("unprotected") } else { "protected for {left}s" }
+        lines.push("{world_name} {g.pos.x} {g.pos.y} {g.pos.z} ({g.stacks.len()} stacks, {state})")
+    }
+    let legacy = try Saved.of(ctx, player)
+    for g in legacy.graves {
+        lines.push("{g.world} {g.pos.x} {g.pos.y} {g.pos.z} ({g.stacks.len()} stacks)")
+    }
+    if lines.is_empty() {
+        try reply(ctx, Text.plain("You have no graves in this world."), false)
         return
     }
-    if list {
-        try reply(ctx, Text.plain(message), false)
+    var message = String("Your graves (use /grave within 5 blocks):")
+    for l in lines {
+        message.push_str("\n{l}")
+    }
+    try reply(ctx, Text.plain(message), false)
+}
+
+// The grave nearest the player within 5 blocks that they may open: their own first, then, oldest
+// first, another player's whose protection has run out. Its items go into empty slots.
+fn claim(ctx: RegionCtx, player: Player, world: World) ! AbiError {
+    let id = try ctx.player_uuid(player)
+    let at = try ctx.player_location(player)
+    var index = try Index.of(ctx, world)
+    let cfg = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    var chosen: usize? = none
+    var protected_left: i64? = none
+    var protected_owner = String()
+    for i in 0..index.graves.len() {
+        let g = index.graves[i].copy()
+        if not near(at.x, at.y, at.z, g.pos) { continue }
+        if owns(g, id.most, id.least) {
+            chosen = some(i)
+            break
+        }
+        let left = protection_left(g, now, cfg.non_owner_protection_time)
+        if left == 0 {
+            if chosen == none { chosen = some(i) }
+        } else if protected_left == none {
+            protected_left = some(left)
+            protected_owner = g.owner_name.copy()
+        }
+    }
+    let i = chosen else {
+        if let left = protected_left {
+            let wait = if left < 0 { String("") } else { " for {left} more seconds" }
+            try reply(ctx, Text.plain("This grave belongs to {protected_owner} and is protected{wait}."), true)
+        } else {
+            try reply(ctx, Text.plain("No grave nearby. Use /graves for locations."), true)
+        }
+        return
+    }
+    let grave = index.graves[i].copy()
+    let inventory = try ctx.player_inventory(player)
+    var remaining = grave.stacks.len()
+    for slot in 0u32..36u32 {
+        if remaining == 0 { break }
+        if not (try ctx.inventory_get(inventory, slot)).is_empty() { continue }
+        remaining -= 1
+        try ctx.inventory_set(inventory, slot, to_bytes(grave.stacks[remaining].item))
+    }
+    if remaining == grave.stacks.len() {
+        try reply(ctx, Text.plain("Free an inventory slot and use /grave again."), true)
+        return
+    }
+    if remaining == 0 {
+        _ = index.graves.remove(i)
     } else {
-        try reply(ctx, Text.plain("No grave nearby. Use /graves for locations."), true)
+        index.graves[i].stacks = grave.stacks[0..remaining].copy()
+    }
+    try index.put(ctx, world)
+    let whose = if owns(grave, id.most, id.least) { String("your") } else { "{grave.owner_name}'s" }
+    try reply(ctx, Text.plain("Recovered {grave.stacks.len() - remaining} stacks from {whose} grave. {remaining} left in it."), false)
+}
+
+fn run(ctx: RegionCtx, player: Player, listing: bool) ! AbiError {
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    let world_name = try ctx.world_name(world)
+    try migrate(ctx, player, world, world_name.copy())
+    if listing {
+        try list(ctx, player, world, world_name)
+    } else {
+        try claim(ctx, player, world)
     }
 }
 
