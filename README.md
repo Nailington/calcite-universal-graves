@@ -11,6 +11,9 @@ On death, eligible inventory and equipment drops go into a private saved record 
 
 ## Build and install
 
+> [!NOTE]
+> Until the hooks this port needs are merged upstream, build Calcite from the [`plugin-death-and-merchant-hooks`](https://github.com/Nailington/calcite/tree/plugin-death-and-merchant-hooks) branch.
+
 Use sibling checkouts of this repository and Calcite. The SDK path in `calx.toml` is `../calcite/plugins/sdk`. Both the SDK and running server must support mutable **player_death (event 53)**; API version 1.0 alone is not sufficient. This project does not patch the server.
 
 With Calx and LLVM's `wasm-ld` on PATH, run from this folder:
