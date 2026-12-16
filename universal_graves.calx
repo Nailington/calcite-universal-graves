@@ -1,27 +1,55 @@
-import calcite.{AbiError, BlockPos, GlobalCtx, Player, RegionCtx, World}
-import calcite.attrs.{Owner, Priority, config, nbt, on, permission, plugin, save}
-import calcite.kit.{CommandInput, Event, Nbt, Part, Text, command_spec, is_command, reply, to_bytes}
+import calcite.{AbiError, BlockPos, GlobalCtx, Inventory, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, Uuid, VIRTUAL_KIND_FAKE_ENTITY, Vec3, VirtualObject, World}
+import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, save}
+import calcite.kit.{CommandInput, Delivery, Event, Nbt, Part, Text, To, arg_spec, arg_text, arg_value, command_spec, from_bytes, is_command, parser_of, reply, tell, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "universal_graves", name: "Universal Graves", version: "0.2.0")
+// The plugin follows Universal Graves' behaviour with its default config (see README): graves are
+// barrier blocks with a head and text shown above them, protected for the owner for a while, and
+// taken back by clicking them.
+
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.3.0")
 pub struct UniversalGraves {
     use_graves: UseGraves
+    open_others: OpenOthers
+    list_others: ListOthers
     config: Config
     legacy: Saved
+    last: LastGrave
     index: Index
+    refresh: Refresh
+    notice: Notice
+    beat: Beat
     died: Died
+    used: Used
+    broken: Broken
     commands: Commands
 }
 
 @permission("universal_graves.use")
 pub struct UseGraves {}
 
-// As the original's `protection` settings: how long, in seconds of server time, only the owner may
-// take a grave's items, or -1 for always.
+// As the original's `universal_graves.can_open_others`: creative operators may open any grave.
+@permission("universal_graves.can_open_others", default: Access.Op, level: 3)
+pub struct OpenOthers {}
+
+// As the original's `universal_graves.list_others`, for `/graves all`.
+@permission("universal_graves.list_others", default: Access.Op, level: 3)
+pub struct ListOthers {}
+
+// The original's defaults, under its own setting names where it has one.
 @config
 pub struct Config {
     pub non_owner_protection_time: i32 = 900
-    pub max_graves_per_player: i32 = 16
+    pub player_grave_limit: i32 = -1
+    pub max_distance_from_source_location: i32 = 8
+    pub replace_any_block: bool = false
+    pub shift_location_on_failure: bool = true
+    pub max_shift_tries: i32 = 5
+    pub max_shift_distance: i32 = 40
+    pub restore_replaced_block_after_player_breaking: bool = true
+    pub shift_click_takes_items: bool = true
+    pub breaking_takes_items: bool = true
+    pub give_death_compass: bool = true
 }
 
 pub struct Stack {
@@ -54,35 +82,157 @@ pub struct Saved {
     pub graves: List<Grave> = []
 }
 
-// A grave in its world's index: whose it is, where, what it holds, and the server tick it was made.
+// The last grave a player got, for the compass they're given as they respawn.
+@save(per: Owner.Player)
+pub struct LastGrave {
+    pub world: String = String()
+    pub id: i64 = 0
+    pub pending: bool = false
+}
+
+// A grave in its world's index. `replaced` is the block state the barrier took the place of,
+// `head` and `label` the objects shown above it, `confirm` the tick `/graves unprotect` was last
+// asked for it, and `notified` whether its owner was told its protection ended.
 @nbt
 pub struct Placed {
+    pub id: i64 = 0
     pub owner_most: u64
     pub owner_least: u64
     pub owner_name: String
     pub pos: BlockPos
     pub stacks: List<Stack>
     pub created: i64
+    pub replaced: i32 = -1
+    pub protection: bool = true
+    pub notified: bool = false
+    pub confirm: i64 = 0
+    pub head: u64 = 0
+    pub label: u64 = 0
+    pub shown: i64 = 0
 }
 
 @save(per: Owner.World)
 pub struct Index {
     pub graves: List<Placed> = []
+    pub next_id: i64 = 1
 }
 
 const TICKS_PER_SECOND: i64 = 20
+// How far away, across, a player is shown graves' heads and text, in blocks.
+const SHOW_RANGE: f64 = 64.0
+// The original's `universal_graves:replaceable` block tag, and air.
+const REPLACEABLE: [str; 44] = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:fire", "minecraft:soul_fire", "minecraft:snow", "minecraft:short_grass", "minecraft:tall_grass", "minecraft:seagrass", "minecraft:tall_seagrass", "minecraft:glow_lichen", "minecraft:moss_carpet", "minecraft:large_fern", "minecraft:fern", "minecraft:lava", "minecraft:water", "minecraft:dandelion", "minecraft:poppy", "minecraft:blue_orchid", "minecraft:allium", "minecraft:azure_bluet", "minecraft:red_tulip", "minecraft:orange_tulip", "minecraft:white_tulip", "minecraft:pink_tulip", "minecraft:oxeye_daisy", "minecraft:cornflower", "minecraft:lily_of_the_valley", "minecraft:wither_rose", "minecraft:torchflower", "minecraft:sunflower", "minecraft:lilac", "minecraft:rose_bush", "minecraft:peony", "minecraft:pitcher_plant", "minecraft:pink_petals", "minecraft:wildflowers", "minecraft:open_eyeblossom", "minecraft:closed_eyeblossom", "minecraft:cactus_flower", "minecraft:flowering_azalea", "minecraft:mangrove_propagule", "minecraft:chorus_flower", "minecraft:spore_blossom"]
 
 fn owns(g: Placed, most: u64, least: u64) -> bool {
     return g.owner_most == most and g.owner_least == least
 }
 
-// Seconds of protection left on `g` at tick `now`: 0 once anyone may take it, -1 for always.
+// Seconds of protection left on `g` at tick `now`: 0 once anyone may open it, -1 for always.
 fn protection_left(g: Placed, now: i64, seconds: i32) -> i64 {
+    if not g.protection { return 0 }
     if seconds < 0 { return -1 }
     let left = g.created + i64(seconds) * TICKS_PER_SECOND - now
     if left <= 0 { return 0 }
     return (left + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND
 }
+
+// As the original's `getFormattedTime`: `1h2m3s`, with no unit left out but zero ones.
+fn formatted(seconds: i64) -> String {
+    if seconds <= 0 { return String("0s") }
+    var out = String()
+    let y = seconds / (60 * 60 * 24 * 365)
+    let d = seconds / (60 * 60 * 24) % 365
+    let h = seconds / (60 * 60) % 24
+    let m = seconds / 60 % 60
+    let s = seconds % 60
+    if y > 0 { out.push_str("{y}y") }
+    if d > 0 { out.push_str("{d}d") }
+    if h > 0 { out.push_str("{h}h") }
+    if m > 0 { out.push_str("{m}m") }
+    if s > 0 { out.push_str("{s}s") }
+    return out
+}
+
+// As the original's `toWorldName`: the ID's path, its words capitalized.
+fn world_title(name: String) -> String {
+    let path = if let at = name.find(":") { name[at + 1..].copy() } else { name.copy() }
+    var out = String()
+    for word in path.split("_") {
+        if word.is_empty() { continue }
+        if not out.is_empty() { out.push(' ') }
+        out.push_str(word[0..1].to_upper_root())
+        out.push_str(word[1..])
+    }
+    return out
+}
+
+fn clamped(v: i32, low: i32, high: i32) -> i32 {
+    if v < low { return low }
+    if v > high { return high }
+    return v
+}
+
+fn position(pos: BlockPos) -> String {
+    return "{pos.x}, {pos.y}, {pos.z}"
+}
+
+fn uuid_tag(most: u64, least: u64) -> Tag {
+    return Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)])
+}
+
+// --- placement -------------------------------------------------------------------------------
+
+fn replaceable(ctx: RegionCtx, world: World, pos: BlockPos, any: bool) -> bool ! AbiError {
+    let name = try ctx.block_state_name(try ctx.block_get(world, pos))
+    let id = if let at = name.find("[") { name[0..at].copy() } else { name.copy() }
+    for r in REPLACEABLE {
+        if id == r { return true }
+    }
+    return any and id != "minecraft:barrier" and id != "minecraft:bedrock"
+}
+
+fn height(world_name: String) -> (i32, i32) {
+    if world_name == "minecraft:overworld" { return (-64, 319) }
+    return (0, 255)
+}
+
+// As the original's `findPos`: the cube shells around `at`, out to `distance`, then `tries` more
+// searches from random places `shift` blocks away.
+fn find_spot(ctx: RegionCtx, world: World, world_name: String, at: BlockPos, cfg: Config, seed: i64) -> BlockPos? ! AbiError {
+    let (low, high) = height(world_name)
+    var origin = BlockPos { x: at.x, y: clamped(at.y, low, high), z: at.z }
+    var random = u64.wrap(seed) * 6364136223846793005 + 1442695040888963407
+    for attempt in 0..cfg.max_shift_tries + 1 {
+        if attempt > 0 {
+            if not cfg.shift_location_on_failure { break }
+            random = random * 6364136223846793005 + 1442695040888963407
+            let dir = (random >> 33) % 6
+            let d = cfg.max_shift_distance
+            if dir == 0 { origin.y = clamped(origin.y - d, low, high) } else if dir == 1 { origin.y = clamped(origin.y + d, low, high) } else if dir == 2 { origin.z -= d } else if dir == 3 { origin.z += d } else if dir == 4 { origin.x -= d } else { origin.x += d }
+        }
+        if try replaceable(ctx, world, origin, false) { return some(origin) }
+        for any in [false, true] {
+            if any and not cfg.replace_any_block { continue }
+            for line in 1..cfg.max_distance_from_source_location + 1 {
+                let side = line * 2 + 1
+                for oy in 0..side {
+                    for ox in 0..side {
+                        for oz in 0..side {
+                            let inner = ox > 0 and ox < side - 1 and oy > 0 and oy < side - 1 and oz > 0 and oz < side - 1
+                            if inner { continue }
+                            let p = BlockPos { x: origin.x - line + ox, y: origin.y - line + oy, z: origin.z - line + oz }
+                            if p.y < low or p.y > high { continue }
+                            if try replaceable(ctx, world, p, any) { return some(p) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return none
+}
+
+// --- death -----------------------------------------------------------------------------------
 
 @on("player_death", priority: Priority.Late)
 pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
@@ -92,23 +242,443 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     if stacks.is_empty() { return }
     if not (try UseGraves.check(ctx, player)) { return }
     let cfg = try Config.get(ctx)
+    if cfg.player_grave_limit == 0 { return }
     let at = try ctx.player_location(player)
     let world = World { raw: at.world }
-    let id = try ctx.player_uuid(player)
-    var index = try Index.of(ctx, world)
-    var count = 0
-    for g in index.graves {
-        if owns(g, id.most, id.least) { count += 1 }
+    let world_name = try ctx.world_name(world)
+    let now = try ctx.server_tick()
+    let spot = try find_spot(ctx, world, world_name.copy(), pos, cfg, now) else {
+        try tell(ctx, player, Text.parse("<red>Couldn't create grave! Your items were dropped at <gold>{position(pos)}</gold> (<yellow>{world_title(world_name)}</yellow>)"))
+        return
     }
-    if cfg.max_graves_per_player >= 0 and count >= cfg.max_graves_per_player { return }
+    let id = try ctx.player_uuid(player)
     let name = try ctx.player_name(player)
-    index.graves.push(Placed { owner_most: id.most, owner_least: id.least, owner_name: name, pos: pos, stacks: stacks, created: try ctx.server_tick() })
+    var index = try Index.of(ctx, world)
+    let replaced = try ctx.block_get(world, spot)
+    try ctx.block_set(world, spot, try ctx.block_state_resolve(String("minecraft:barrier")), 3)
+    let grave_id = index.next_id
+    index.next_id += 1
+    index.graves.push(Placed { id: grave_id, owner_most: id.most, owner_least: id.least, owner_name: name, pos: spot, stacks: stacks, created: now, replaced: i32.wrap(replaced) })
+    // As the original's `player_grave_limit`: past it, the owner's oldest graves break.
+    if cfg.player_grave_limit > 0 {
+        var count = 0
+        for g in index.graves {
+            if owns(g, id.most, id.least) { count += 1 }
+        }
+        var i = 0usize
+        while count > cfg.player_grave_limit and i < index.graves.len() {
+            if owns(index.graves[i], id.most, id.least) {
+                try destroy(ctx, world, world_name.copy(), mut index, i, none, true)
+                count -= 1
+                continue
+            }
+            i += 1
+        }
+    }
     try index.put(ctx, world)
+    var last = try LastGrave.of(ctx, player)
+    last.world = world_name.copy()
+    last.id = grave_id
+    last.pending = true
+    try last.put(ctx, player)
     try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+    try tell(ctx, player, Text.parse("<white>Created grave at <yellow>{position(spot)}</yellow> (<gray>{world_title(world_name)}</gray>)"))
 }
 
-// Moves a 0.1 player's graves into their worlds' indexes, as if made now, where that world is the
-// one they're in; graves in other worlds wait until they're there.
+// --- taking and breaking ---------------------------------------------------------------------
+
+fn sneaking(ctx: RegionCtx, player: Player) -> bool ! AbiError {
+    let snap = try ctx.entity_snapshot(try ctx.player_entity(player))
+    return snap.flags & 2 != 0
+}
+
+fn may_open(ctx: RegionCtx, player: Player, g: Placed, cfg: Config, now: i64) -> bool ! AbiError {
+    let id = try ctx.player_uuid(player)
+    if owns(g, id.most, id.least) { return true }
+    if protection_left(g, now, cfg.non_owner_protection_time) == 0 { return true }
+    // GAME_MODE_CREATIVE is 1.
+    return (try ctx.player_game_mode(player)) == 1 and (try OpenOthers.check(ctx, player))
+}
+
+fn find_at(index: Index, pos: BlockPos) -> usize? {
+    for i in 0..index.graves.len() {
+        let p = index.graves[i].pos
+        if p.x == pos.x and p.y == pos.y and p.z == pos.z { return some(i) }
+    }
+    return none
+}
+
+// The inventory slot a stack goes back to: its equipment slot if it has one and that's empty, else
+// the first empty slot of the hotbar and then the rest, as the original's closest-slot move does
+// for stacks whose own slot is taken.
+fn slot_for(ctx: RegionCtx, inventory: Inventory, stack: Tag, taken: List<bool>) -> u32? ! AbiError {
+    let equippable = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, String("minecraft:equippable"))
+    let found = try ctx.item_component(to_bytes(stack), equippable)
+    if not found.is_empty() {
+        if let ok(Tag.Compound(e)) = from_bytes(found) {
+            if let Tag.String(s) = e.find("slot") {
+                let want: u32? = if s == "head" { some(39u32) } else if s == "chest" { some(38u32) } else if s == "legs" { some(37u32) } else if s == "feet" { some(36u32) } else if s == "offhand" { some(40u32) } else { none }
+                if let w = want {
+                    if not taken[usize(w)] and (try ctx.inventory_get(inventory, w)).is_empty() { return some(w) }
+                }
+            }
+        }
+    }
+    for slot in 0u32..36u32 {
+        if taken[usize(slot)] { continue }
+        if (try ctx.inventory_get(inventory, slot)).is_empty() { return some(slot) }
+    }
+    return none
+}
+
+// As the original's `quickEquip`: every stack the player has room for goes back to them. Returns
+// how many stacks are left.
+fn take(ctx: RegionCtx, player: Player, g: mut Placed) -> usize ! AbiError {
+    let inventory = try ctx.player_inventory(player)
+    var taken = List<bool>()
+    for _ in 0..41 { taken.push(false) }
+    var left = List<Stack>()
+    for s in g.stacks {
+        if let slot = try slot_for(ctx, inventory, s.item.copy(), taken) {
+            try ctx.inventory_set(inventory, slot, to_bytes(s.item))
+            taken[usize(slot)] = true
+        } else {
+            left.push(s.copy())
+        }
+    }
+    g.stacks = left
+    return g.stacks.len()
+}
+
+fn spawn_items(ctx: RegionCtx, world: World, pos: BlockPos, stacks: List<Stack>) ! AbiError {
+    let item = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:item"))
+    for s in stacks {
+        var fields = LinkedMap<String, Tag>()
+        fields.insert(String("Item"), s.item.copy())
+        fields.insert(String("PickupDelay"), Tag.Short(10))
+        _ = try ctx.entity_spawn(world, item, Vec3 { x: f64(pos.x) + 0.5, y: f64(pos.y) + 0.5, z: f64(pos.z) + 0.5 }, to_bytes(Tag.Compound(fields)))
+    }
+}
+
+// As the original's `destroyGrave`: its owner, if online and not the one who broke it, is told;
+// what's left in it drops where `drop` says; and the block it replaced comes back.
+fn destroy(ctx: RegionCtx, world: World, world_name: String, index: mut Index, i: usize, breaker: Player?, drop: bool) ! AbiError {
+    let g = index.graves.remove(i)
+    let count = g.stacks.len()
+    if drop { try spawn_items(ctx, world, g.pos, g.stacks.copy()) }
+    if let ok(p) = ctx.player_by_uuid(Uuid { most: g.owner_most, least: g.owner_least }) {
+        let online = match ctx.player_online(p) {
+            ok(v) => v,
+            err(_) => false,
+        }
+        let breaker_is_owner = if let b = breaker { b.raw == p.raw } else { false }
+        if online and not breaker_is_owner {
+            // The owner may be in another region, where only a message reaches them.
+            let notice = Notice { player: p.raw, markup: "<gray>Your grave at <white>{position(g.pos)}</white> (<white>{world_title(world_name)}</white>) containing <white>{count}</white> item(s) has been broken!" }
+            if let err(e) = notice.send(ctx, To.Player(p), Delivery {}) {
+                if let err(_) = ctx.log(LOG_LEVEL_WARN, "telling the owner failed: {e.name()}") {}
+            }
+        }
+    }
+    let state = if g.replaced >= 0 { u32.wrap(g.replaced) } else { try ctx.block_state_resolve(String("minecraft:air")) }
+    try ctx.block_set(world, g.pos, state, 3)
+    for o in [g.head, g.label] {
+        if o != 0 {
+            if let err(_) = ctx.virtual_destroy(VirtualObject { raw: o }) {}
+        }
+    }
+}
+
+// Right-clicking a grave, as the original's `useWithoutItem`. With no grave menu on Calcite, a
+// click takes the items, as the original's sneak-click does.
+@on("player_interact_block", priority: Priority.Early)
+pub fn used(ctx: RegionCtx, event: Event) ! AbiError {
+    let player = event.player("player") else return
+    let pos = event.get<BlockPos>("pos") else return
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    var index = try Index.of(ctx, world)
+    let i = find_at(index, pos) else return
+    let holding = event.fields.contains(String("item"))
+    // Sneaking with an item in hand uses it as on any block.
+    if holding and (try sneaking(ctx, player)) { return }
+    try Event.cancel(ctx, true)
+    let hand = event.get<i32>("hand") ?? 0
+    if hand != 0 { return }
+    let cfg = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    if not (try may_open(ctx, player, index.graves[i].copy(), cfg, now)) { return }
+    if not cfg.shift_click_takes_items { return }
+    let left = try take(ctx, player, mut index.graves[i])
+    let world_name = try ctx.world_name(world)
+    if left == 0 {
+        try destroy(ctx, world, world_name, mut index, i, some(player), false)
+    }
+    try index.put(ctx, world)
+}
+
+// Breaking a grave, as the original's `playerWillDestroy`. A barrier only breaks in creative.
+@on("block_break", priority: Priority.Early)
+pub fn broken(ctx: RegionCtx, event: Event) ! AbiError {
+    let player = event.player("player") else return
+    let pos = event.get<BlockPos>("pos") else return
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    var index = try Index.of(ctx, world)
+    let i = find_at(index, pos) else return
+    let cfg = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    if not (try may_open(ctx, player, index.graves[i].copy(), cfg, now)) {
+        try Event.cancel(ctx, true)
+        return
+    }
+    let id = try ctx.player_uuid(player)
+    if cfg.breaking_takes_items and owns(index.graves[i], id.most, id.least) {
+        _ = try take(ctx, player, mut index.graves[i])
+    }
+    try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+    let world_name = try ctx.world_name(world)
+    try destroy(ctx, world, world_name, mut index, i, some(player), true)
+    if not cfg.restore_replaced_block_after_player_breaking {
+        try ctx.block_set(world, pos, try ctx.block_state_resolve(String("minecraft:air")), 3)
+    }
+    try index.put(ctx, world)
+}
+
+// --- what players see ------------------------------------------------------------------------
+
+fn head_item(g: Placed, protected: bool) -> Tag {
+    var item = LinkedMap<String, Tag>()
+    item.insert(String("count"), Tag.Int(1))
+    if protected {
+        item.insert(String("id"), Tag.String(String("minecraft:player_head")))
+        var profile = LinkedMap<String, Tag>()
+        profile.insert(String("name"), Tag.String(g.owner_name.copy()))
+        profile.insert(String("id"), uuid_tag(g.owner_most, g.owner_least))
+        var components = LinkedMap<String, Tag>()
+        components.insert(String("minecraft:profile"), Tag.Compound(profile))
+        item.insert(String("components"), Tag.Compound(components))
+    } else {
+        item.insert(String("id"), Tag.String(String("minecraft:skeleton_skull")))
+    }
+    return Tag.Compound(item)
+}
+
+fn floats(v: List<f32>) -> Tag {
+    var out = List<Tag>()
+    for f in v { out.push(Tag.Float(f)) }
+    return Tag.List(out)
+}
+
+fn transformation(scale: f32, y: f32) -> Tag {
+    var t = LinkedMap<String, Tag>()
+    t.insert(String("left_rotation"), floats([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    t.insert(String("right_rotation"), floats([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    t.insert(String("translation"), floats([0.0f32, y, 0.0f32]))
+    t.insert(String("scale"), floats([scale, scale, scale]))
+    return Tag.Compound(t)
+}
+
+// The original's default model text: whose grave, what's in it and how long it's protected for.
+// Calcite doesn't give plugins the death message, so its line is left out.
+fn label_text(g: Placed, left: i64) -> String {
+    var lines = "<gold>Grave of <yellow>{g.owner_name}</yellow></gold>\n<gray>Items: <white>{g.stacks.len()}</white> XP: <white>0</white></gray>"
+    if left != 0 {
+        let time = if left < 0 { String("∞") } else { formatted(left) }
+        lines.push_str("\n<blue>Protected for <white>{time}</white></blue>")
+    }
+    return lines
+}
+
+fn object_spec(world_name: String, g: Placed, kind: str, fields: LinkedMap<String, Tag>, y: f64) -> List<u8> {
+    var s = LinkedMap<String, Tag>()
+    s.insert(String("world"), Tag.String(world_name.copy()))
+    s.insert(String("pos"), Tag.List([Tag.Double(f64(g.pos.x) + 0.5), Tag.Double(f64(g.pos.y) + y), Tag.Double(f64(g.pos.z) + 0.5)]))
+    s.insert(String("type"), Tag.String(String(kind)))
+    s.insert(String("nbt"), Tag.Compound(fields.copy()))
+    return to_bytes(Tag.Compound(s))
+}
+
+// Whether updating `o` failed, as it does for an object a restart left stale.
+fn update_failed(ctx: RegionCtx, o: u64, body: List<u8>) -> bool {
+    return match ctx.virtual_update(VirtualObject { raw: o }, body) {
+        ok => false,
+        err(_) => true,
+    }
+}
+
+// Makes or updates grave `i`'s head and text, at most once a second, and shows them to `player`.
+fn show(ctx: RegionCtx, world_name: String, index: mut Index, i: usize, player: Player, now: i64, cfg: Config) ! AbiError {
+    let left = protection_left(index.graves[i], now, cfg.non_owner_protection_time)
+    let g = index.graves[i].copy()
+    let fresh = now - g.shown >= TICKS_PER_SECOND
+    var head = LinkedMap<String, Tag>()
+    head.insert(String("item"), head_item(g, left != 0))
+    head.insert(String("transformation"), transformation(0.8f32, 0.0f32))
+    var label = LinkedMap<String, Tag>()
+    let text = try Text.parse(label_text(g, left)).component(ctx)
+    label.insert(String("text"), try from_bytes(text))
+    label.insert(String("billboard"), Tag.String(String("center")))
+    label.insert(String("shadow"), Tag.Byte(1))
+    var brightness = LinkedMap<String, Tag>()
+    brightness.insert(String("block"), Tag.Int(15))
+    brightness.insert(String("sky"), Tag.Int(15))
+    label.insert(String("brightness"), Tag.Compound(brightness))
+    let head_spec = object_spec(world_name.copy(), g, "minecraft:item_display", head, 0.5)
+    let label_spec = object_spec(world_name.copy(), g, "minecraft:text_display", label, 1.2)
+    if g.head == 0 or (fresh and update_failed(ctx, g.head, head_spec.copy())) {
+        index.graves[i].head = (try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, head_spec)).raw
+    }
+    if g.label == 0 or (fresh and update_failed(ctx, g.label, label_spec.copy())) {
+        index.graves[i].label = (try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, label_spec)).raw
+    }
+    if fresh { index.graves[i].shown = now }
+    if let err(_) = ctx.virtual_show(VirtualObject { raw: index.graves[i].head }, player) {}
+    if let err(_) = ctx.virtual_show(VirtualObject { raw: index.graves[i].label }, player) {}
+}
+
+// A message for a player, told in the region holding them.
+@message(region: "noticed")
+pub struct Notice {
+    player: u64
+    markup: String
+}
+
+pub fn noticed(ctx: RegionCtx, m: Notice) ! AbiError {
+    try tell(ctx, Player { raw: m.player }, Text.parse(m.markup.copy()))
+}
+
+// Once a second, each online player's region shows them the graves near them, tells them when one
+// of theirs stops being protected, and takes back compasses for graves that are gone.
+@message(region: "refreshed")
+pub struct Refresh {
+    player: u64
+}
+
+@every(ticks: 20)
+pub fn beat(ctx: GlobalCtx) ! AbiError {
+    for p in try ctx.server_players() {
+        let m = Refresh { player: p.player }
+        if let err(_) = m.send(ctx, To.Player(Player { raw: p.player }), Delivery {}) {}
+    }
+}
+
+pub fn refreshed(ctx: RegionCtx, m: Refresh) ! AbiError {
+    let player = Player { raw: m.player }
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    let world_name = try ctx.world_name(world)
+    let id = try ctx.player_uuid(player)
+    let cfg = try Config.get(ctx)
+    let now = try ctx.server_tick()
+    var index = try Index.of(ctx, world)
+    if index.graves.is_empty() {
+        compasses(ctx, player, world_name, index)
+        return
+    }
+    for i in 0..index.graves.len() {
+        let g = index.graves[i].copy()
+        let dx = at.x - f64(g.pos.x)
+        let dz = at.z - f64(g.pos.z)
+        if dx * dx + dz * dz <= SHOW_RANGE * SHOW_RANGE {
+            try show(ctx, world_name.copy(), mut index, i, player, now, cfg)
+        }
+        if owns(g, id.most, id.least) and not g.notified and protection_left(g, now, cfg.non_owner_protection_time) == 0 {
+            index.graves[i].notified = true
+            try tell(ctx, player, Text.parse("<red>Your grave at <gold>{position(g.pos)}</gold> (<white>{world_title(world_name)}</white>) containing <yellow>{g.stacks.len()}</yellow> item(s) is no longer protected!"))
+        }
+    }
+    try index.put(ctx, world)
+    compasses(ctx, player, world_name, index)
+}
+
+// Compass upkeep never stops the rest of a refresh from saving.
+fn compasses(ctx: RegionCtx, player: Player, world_name: String, index: Index) {
+    if let err(e) = give_compass(ctx, player, world_name.copy(), index) {
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, "giving the compass failed: {e.name()}") {}
+    }
+    if let err(e) = drop_stale_compasses(ctx, player, world_name, index) {
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, "compass upkeep failed: {e.name()}") {}
+    }
+}
+
+// --- the grave compass -----------------------------------------------------------------------
+
+const COMPASS_MARK: str = "universal_graves:grave"
+
+fn compass_for(ctx: RegionCtx, world_name: String, g: Placed) -> List<u8> ! AbiError {
+    let compass = try ctx.id_resolve(REGISTRY_ITEM, String("minecraft:compass"))
+    var target = LinkedMap<String, Tag>()
+    target.insert(String("pos"), Tag.IntArray([g.pos.x, g.pos.y, g.pos.z]))
+    target.insert(String("dimension"), Tag.String(world_name.copy()))
+    var tracker = LinkedMap<String, Tag>()
+    tracker.insert(String("target"), Tag.Compound(target))
+    tracker.insert(String("tracked"), Tag.Byte(0))
+    var mark = LinkedMap<String, Tag>()
+    mark.insert(String(COMPASS_MARK), Tag.Long(g.id))
+    var components = LinkedMap<String, Tag>()
+    components.insert(String("minecraft:lodestone_tracker"), Tag.Compound(tracker))
+    components.insert(String("minecraft:custom_data"), Tag.Compound(mark))
+    components.insert(String("minecraft:item_name"), try from_bytes(try Text.parse("Grave of {g.owner_name}").component(ctx)))
+    return try ctx.item_make(compass, 1, to_bytes(Tag.Compound(components)))
+}
+
+// As the original: a player who died with a grave gets a compass to it once they're alive again,
+// unless they still carry one. Done from the refresh, since the respawn event comes before the
+// player is back.
+fn give_compass(ctx: RegionCtx, player: Player, world_name: String, index: Index) ! AbiError {
+    let cfg = try Config.get(ctx)
+    var last = try LastGrave.of(ctx, player)
+    if not last.pending { return }
+    let snap = try ctx.entity_snapshot(try ctx.player_entity(player))
+    if snap.health <= 0.0f32 { return }
+    last.pending = false
+    try last.put(ctx, player)
+    if not cfg.give_death_compass or last.world != world_name { return }
+    for g in index.graves {
+        if g.id != last.id { continue }
+        let inventory = try ctx.player_inventory(player)
+        for slot in 0u32..36u32 {
+            if not (try ctx.inventory_get(inventory, slot)).is_empty() { continue }
+            try ctx.inventory_set(inventory, slot, try compass_for(ctx, world_name.copy(), g))
+            return
+        }
+    }
+}
+
+// As the original's compass, which removes itself once its grave is gone.
+fn drop_stale_compasses(ctx: RegionCtx, player: Player, world_name: String, index: Index) ! AbiError {
+    let custom = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, String("minecraft:custom_data"))
+    let inventory = try ctx.player_inventory(player)
+    for slot in 0u32..41u32 {
+        let stack = try ctx.inventory_get(inventory, slot)
+        if stack.is_empty() { continue }
+        let data = try ctx.item_component(stack, custom)
+        if data.is_empty() { continue }
+        let ok(Tag.Compound(fields)) = from_bytes(data) else continue
+        let Tag.Long(grave) = fields.find(COMPASS_MARK) else continue
+        let target = item_target(ctx, stack) ?? String()
+        if target != world_name { continue }
+        var present = false
+        for g in index.graves {
+            if g.id == grave { present = true }
+        }
+        if not present { try ctx.inventory_set(inventory, slot, []) }
+    }
+}
+
+fn item_target(ctx: RegionCtx, stack: List<u8>) -> String? {
+    let ok(t) = ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, String("minecraft:lodestone_tracker")) else return none
+    let ok(found) = ctx.item_component(stack, t) else return none
+    let ok(Tag.Compound(fields)) = from_bytes(found) else return none
+    let Tag.Compound(target) = fields.find("target") else return none
+    let Tag.String(dim) = target.find("dimension") else return none
+    return some(dim.copy())
+}
+
+// --- commands --------------------------------------------------------------------------------
+
+// Moves a 0.1 player's graves into the index of the world they're in.
 fn migrate(ctx: RegionCtx, player: Player, world: World, world_name: String) ! AbiError {
     var legacy = try Saved.of(ctx, player)
     if legacy.graves.is_empty() { return }
@@ -122,114 +692,96 @@ fn migrate(ctx: RegionCtx, player: Player, world: World, world_name: String) ! A
             kept.push(g.copy())
             continue
         }
-        index.graves.push(Placed { owner_most: id.most, owner_least: id.least, owner_name: name.copy(), pos: g.pos, stacks: g.stacks.copy(), created: now })
+        index.graves.push(Placed { id: index.next_id, owner_most: id.most, owner_least: id.least, owner_name: name.copy(), pos: g.pos, stacks: g.stacks.copy(), created: now })
+        index.next_id += 1
     }
     legacy.graves = kept
     try index.put(ctx, world)
     try legacy.put(ctx, player)
 }
 
-fn near(x: f64, y: f64, z: f64, pos: BlockPos) -> bool {
-    let dx = x - f64(pos.x) - 0.5
-    let dy = y - f64(pos.y) - 0.5
-    let dz = z - f64(pos.z) - 0.5
-    return dx * dx + dy * dy + dz * dz <= 25.0
+// The original's grave list entry, as its list menu shows it.
+fn entry(g: Placed, world_name: String, now: i64, cfg: Config, number: usize, with_owner: bool) -> String {
+    let left = protection_left(g, now, cfg.non_owner_protection_time)
+    let owner = if with_owner { "<dark_gray>[<white>{g.owner_name}</white>]</dark_gray> " } else { String() }
+    let state = if left == 0 { String("<blue>Not protected!</blue>") } else if left < 0 { String("<blue>Protected for <white>∞</white></blue>") } else { "<blue>Protected for <white>{formatted(left)}</white></blue>" }
+    return "<white>#{number}</white> {owner}{position(g.pos)} <gray>({world_title(world_name)})</gray>\n  <gray>Items: <white>{g.stacks.len()}</white> XP: <white>0</white></gray>\n  {state}\n  <red>Breaks in <white>∞</white></red>"
 }
 
-fn list(ctx: RegionCtx, player: Player, world: World, world_name: String) ! AbiError {
+fn list(ctx: RegionCtx, player: Player, world: World, world_name: String, all: bool) ! AbiError {
     let id = try ctx.player_uuid(player)
     let index = try Index.of(ctx, world)
     let cfg = try Config.get(ctx)
     let now = try ctx.server_tick()
-    var lines = List<String>()
+    var out = if all { String("<gold>All graves</gold>") } else { String("<gold>Your graves</gold>") }
+    var any = false
+    var number = 0usize
     for g in index.graves {
-        if not owns(g, id.most, id.least) { continue }
-        let left = protection_left(g, now, cfg.non_owner_protection_time)
-        let state = if left < 0 { String("protected") } else if left == 0 { String("unprotected") } else { "protected for {left}s" }
-        lines.push("{world_name} {g.pos.x} {g.pos.y} {g.pos.z} ({g.stacks.len()} stacks, {state})")
+        if not all and not owns(g, id.most, id.least) { continue }
+        number += 1
+        any = true
+        out.push_str("\n")
+        out.push_str(entry(g, world_name.copy(), now, cfg, number, all))
     }
-    let legacy = try Saved.of(ctx, player)
-    for g in legacy.graves {
-        lines.push("{g.world} {g.pos.x} {g.pos.y} {g.pos.z} ({g.stacks.len()} stacks)")
-    }
-    if lines.is_empty() {
-        try reply(ctx, Text.plain("You have no graves in this world."), false)
-        return
-    }
-    var message = String("Your graves (use /grave within 5 blocks):")
-    for l in lines {
-        message.push_str("\n{l}")
-    }
-    try reply(ctx, Text.plain(message), false)
+    if not any { out.push_str("\n<gray>None in this world.</gray>") }
+    try reply(ctx, Text.parse(out), false)
 }
 
-// The grave nearest the player within 5 blocks that they may open: their own first, then, oldest
-// first, another player's whose protection has run out. Its items go into empty slots.
-fn claim(ctx: RegionCtx, player: Player, world: World) ! AbiError {
+// The original's "Remove Protection" button: asked once, it says it can't be undone; asked again
+// within 5 seconds, the grave's protection ends for good.
+fn unprotect(ctx: RegionCtx, player: Player, world: World, number: i32) ! AbiError {
     let id = try ctx.player_uuid(player)
-    let at = try ctx.player_location(player)
     var index = try Index.of(ctx, world)
     let cfg = try Config.get(ctx)
     let now = try ctx.server_tick()
-    var chosen: usize? = none
-    var protected_left: i64? = none
-    var protected_owner = String()
+    var seen = 0
     for i in 0..index.graves.len() {
-        let g = index.graves[i].copy()
-        if not near(at.x, at.y, at.z, g.pos) { continue }
-        if owns(g, id.most, id.least) {
-            chosen = some(i)
-            break
+        if not owns(index.graves[i], id.most, id.least) { continue }
+        seen += 1
+        if seen != number { continue }
+        if protection_left(index.graves[i], now, cfg.non_owner_protection_time) == 0 {
+            try reply(ctx, Text.parse(String("<blue>Not protected!</blue>")), true)
+            return
         }
-        let left = protection_left(g, now, cfg.non_owner_protection_time)
-        if left == 0 {
-            if chosen == none { chosen = some(i) }
-        } else if protected_left == none {
-            protected_left = some(left)
-            protected_owner = g.owner_name.copy()
+        if now - index.graves[i].confirm > 5 * TICKS_PER_SECOND {
+            index.graves[i].confirm = now
+            try index.put(ctx, world)
+            try reply(ctx, Text.parse("<red>Remove Protection</red>\n<dark_red><bold>You can't reverse this action!</bold></dark_red>\n<white>Run /graves unprotect {number} again to confirm</white>"), false)
+            return
         }
-    }
-    let i = chosen else {
-        if let left = protected_left {
-            let wait = if left < 0 { String("") } else { " for {left} more seconds" }
-            try reply(ctx, Text.plain("This grave belongs to {protected_owner} and is protected{wait}."), true)
-        } else {
-            try reply(ctx, Text.plain("No grave nearby. Use /graves for locations."), true)
-        }
+        index.graves[i].protection = false
+        index.graves[i].confirm = 0
+        index.graves[i].shown = 0
+        try index.put(ctx, world)
+        try reply(ctx, Text.parse("<white>Removed the protection of grave #{number}.</white>"), false)
         return
     }
-    let grave = index.graves[i].copy()
-    let inventory = try ctx.player_inventory(player)
-    var remaining = grave.stacks.len()
-    for slot in 0u32..36u32 {
-        if remaining == 0 { break }
-        if not (try ctx.inventory_get(inventory, slot)).is_empty() { continue }
-        remaining -= 1
-        try ctx.inventory_set(inventory, slot, to_bytes(grave.stacks[remaining].item))
-    }
-    if remaining == grave.stacks.len() {
-        try reply(ctx, Text.plain("Free an inventory slot and use /grave again."), true)
-        return
-    }
-    if remaining == 0 {
-        _ = index.graves.remove(i)
-    } else {
-        index.graves[i].stacks = grave.stacks[0..remaining].copy()
-    }
-    try index.put(ctx, world)
-    let whose = if owns(grave, id.most, id.least) { String("your") } else { "{grave.owner_name}'s" }
-    try reply(ctx, Text.plain("Recovered {grave.stacks.len() - remaining} stacks from {whose} grave. {remaining} left in it."), false)
+    try reply(ctx, Text.parse("<red>You have no grave #{number} in this world.</red>"), true)
 }
 
-fn run(ctx: RegionCtx, player: Player, listing: bool) ! AbiError {
+fn run(ctx: RegionCtx, player: Player, cmd: CommandInput) ! AbiError {
     let at = try ctx.player_location(player)
     let world = World { raw: at.world }
     let world_name = try ctx.world_name(world)
     try migrate(ctx, player, world, world_name.copy())
-    if listing {
-        try list(ctx, player, world, world_name)
+    let action = match arg_text(cmd, "action") {
+        ok(v) => v ?? String(),
+        err(_) => String(),
+    }
+    if action == "unprotect" {
+        let number = match arg_value<i32>(cmd, "number") {
+            ok(v) => v ?? 1,
+            err(_) => 1,
+        }
+        try unprotect(ctx, player, world, number)
+    } else if action == "all" {
+        if not (try ListOthers.check(ctx, player)) {
+            try reply(ctx, Text.parse(String("<red>You don't have permission to list other players' graves.</red>")), true)
+            return
+        }
+        try list(ctx, player, world, world_name, true)
     } else {
-        try claim(ctx, player, world)
+        try list(ctx, player, world, world_name, false)
     }
 }
 
@@ -237,16 +789,17 @@ pub struct Commands {}
 
 impl Part for Commands {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        for name in ["grave", "graves"] {
-            _ = try ctx.command_register(command_spec([String(name)], [], 0, "universal_graves.use", "region"))
-        }
+        // `/graves`, `/graves all` and `/graves unprotect <number>`.
+        let (word, word_props) = parser_of("String")
+        let (int, int_props) = parser_of("i32")
+        _ = try ctx.command_register(command_spec([String("graves")], [arg_spec("action", word, word_props, false), arg_spec("number", int, int_props, false)], 0, "universal_graves.use", "region"))
     }
 
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         if not is_command(kind) { return none }
         let ok(cmd) = CommandInput.read(data) else return none
         let player = cmd.sender.player() else return none
-        if let err(error) = run(RegionCtx { token: token }, player, cmd.command == "graves") {
+        if let err(error) = run(RegionCtx { token: token }, player, cmd) {
             return some(error.code)
         }
         return some(0)

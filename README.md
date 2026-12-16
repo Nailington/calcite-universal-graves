@@ -1,26 +1,50 @@
 # Universal Graves for Calcite (unofficial port)
 
 > [!IMPORTANT]
-> This is an unofficial port of [Universal Graves](https://github.com/Patbox/UniversalGraves), a server-side Fabric mod by Patbox and contributors, to the [Calcite](https://github.com/ellipog/calcite) Minecraft server. The original is Fabric-only and licensed under the [GNU LGPL v3.0](https://github.com/Patbox/UniversalGraves/blob/main/LICENSE). This plugin is written in Calx, compiled to WebAssembly, and covers only part of the original's features (see Differences). It contains no upstream code or assets, and Patbox hasn't endorsed it. For the original mod, see [Modrinth](https://modrinth.com/mod/universal-graves) or its GitHub releases.
+> This is an unofficial port of [Universal Graves](https://github.com/Patbox/UniversalGraves), a server-side Fabric mod by Patbox and contributors, to the [Calcite](https://github.com/ellipog/calcite) Minecraft server. The original is Fabric-only and licensed under the [GNU LGPL v3.0](https://github.com/Patbox/UniversalGraves/blob/main/LICENSE). This plugin is written in Calx, compiled to WebAssembly, and aims to behave like the original with its default settings. It contains no upstream code or assets, and Patbox hasn't endorsed it. For the original mod, see [Modrinth](https://modrinth.com/mod/universal-graves) or its GitHub releases.
 
-When you die, the items you would have dropped are saved in a grave at the spot where you died. Players don't need a client mod, and the server needs no external database.
+Players don't need a client mod, and the server needs no external database.
 
-- `/graves` lists your graves in the world you're in, with coordinates, how many stacks are left and how long they're protected.
-- `/grave` opens the nearest grave within five blocks that you're allowed to take from.
+## How it works
 
-The loot rules follow the original's defaults. Only the owner can take items from a grave for the first 15 minutes of server time. After that anyone can, so a grave left too long can be looted by other players. A player who tries too early is told whose grave it is and how many seconds of protection are left. Graves never expire on their own.
+When you die, a grave appears near where you died and your items go into it instead of onto the ground. You're told `Created grave at x, y, z (Overworld)`. Like the original, the grave is a barrier block with your head and a few lines of text above it:
 
-Each stack goes into an empty slot in your hotbar or main inventory, with all its enchantments, names and other data intact. If you run out of room, the rest stays in the grave: clear some space and run `/grave` again. Items never merge into existing stacks, replace armor you're wearing or fall on the ground.
+```
+Grave of Steve
+Items: 3 XP: 0
+Protected for 14m32s
+```
+
+When you respawn you get a compass named "Grave of Steve" that points to it. The compass disappears once the grave is gone.
+
+Right-click your grave to take your items back. Armor and other equippable items go back on if that slot is free, and everything else goes into empty inventory slots. Whatever doesn't fit stays in the grave, and the grave disappears once it's empty.
+
+For the first 15 minutes of server time, only you can take from your grave. Other players who click it get nothing. When protection ends you're told `Your grave at x, y, z (Overworld) containing 3 item(s) is no longer protected!`, the head turns into a skeleton skull, and anyone can take the items. If someone else empties or breaks your grave, you're told it `has been broken!`.
+
+You can end the protection early, as with the original's "Remove Protection" button. Run `/graves unprotect <number>` and it warns `You can't reverse this action!`. Run it again within 5 seconds to confirm, and other players can loot the grave straight away.
+
+- `/graves` lists your graves in the world you're in, numbered, with their position, item count and protection time.
+- `/graves all` lists everyone's graves, for operators, like the original's `/graves all`.
+- Creative operators can open any grave, as with the original's `universal_graves.can_open_others`.
+
+Graves never expire, which matches the original's default `breaking_time` of -1.
 
 ## Settings
 
-`plugins/universal_graves/config.toml`, read when the server starts:
+`plugins/universal_graves/config.toml`, read when the server starts. The names follow the original's config:
 
 ```toml
-# Seconds of server time that only the owner may open a grave, or -1 to protect it forever.
-non_owner_protection_time = 900
-# Graves a player can have in one world before new deaths drop items normally. -1 for no limit.
-max_graves_per_player = 16
+non_owner_protection_time = 900                     # seconds; -1 protects forever
+player_grave_limit = -1                             # past this, the owner's oldest grave breaks
+max_distance_from_source_location = 8               # how far around the death spot to look for room
+replace_any_block = false
+shift_location_on_failure = true                    # then try 5 random spots 40 blocks away
+max_shift_tries = 5
+max_shift_distance = 40
+restore_replaced_block_after_player_breaking = true
+shift_click_takes_items = true
+breaking_takes_items = true
+give_death_compass = true
 ```
 
 Like the original, protection counts server ticks, so time doesn't pass while the server is off.
@@ -45,33 +69,46 @@ Copy `universal_graves.wasm` and `universal_graves.toml` into the server's `plug
 
 ```toml
 [plugins.universal_graves]
-grant = ["commands", "events", "persistence", "world_write"]
+grant = ["commands", "events", "persistence", "virtual", "world_write"]
 ```
 
 The `universal_graves.use` permission controls who gets graves and who can open them.
 
-Upgrading from 0.1: 0.1 kept graves in each player's own record. 0.2 moves them into the world's grave list the first time their owner runs `/grave` or `/graves` in that world, and their protection starts again from that moment.
+Upgrading from 0.1 or 0.2: older graves have no block. They move into the world's grave list the first time their owner runs `/graves` in that world, and their protection starts again from that moment.
 
 ## Differences from the original
 
-- There's no grave block, hologram or menu. You use `/grave` and `/graves` instead of clicking a grave.
-- Experience isn't stored in the grave and drops the normal vanilla way, because Calcite's plugin API can't give a player experience yet.
-- No grave compass, no grave expiry or `breaking_time`, no paying to unlock, no remote unlocking and no admin commands.
-- Items from separate loot tables aren't saved, Curse of Vanishing items still vanish, and no grave is made with keepInventory on.
-- If you die somewhere you can't get back to, such as the void, that grave is stuck. Claim your items before you remove the plugin.
+These come from things Calcite's plugin API can't do yet:
 
-The plugin saves graves in Calcite's per-world plugin storage. A claim moves items into your inventory and updates the grave in one step, and if anything fails Calcite drops both changes. Whether a grave survives a crash depends on Calcite's journal and world saves, so back up the world and the plugin data together. Don't run another plugin that also rewrites death drops.
+- **No grave menu.** Calcite can't open custom container screens for plugins, so right-clicking a grave takes the items directly, as the original's sneak-click does. Removing protection is the `/graves unprotect` command instead of a menu button, and `/graves` lists in chat instead of a menu.
+- **No XP in the grave.** There's no plugin call to give a player experience, so XP drops the normal vanilla way and the grave shows `XP: 0`.
+- **No death message line.** Calcite doesn't pass the death message to plugins, so the grave's second line ("Steve was slain by Zombie") is left out.
+
+And a few smaller ones:
+
+- The original's teleport, fetch, unlock-cost and admin "modify" actions in its menus aren't there.
+- Only the grave's owner can run `/graves unprotect`; in the original, a creative operator with access could press the button too.
+- Graves are shown to players within 64 blocks, and their text updates once a second.
+- Items from separate loot tables aren't saved, Curse of Vanishing items still vanish, and no grave is made with keepInventory on, all as in the original.
+
+The plugin saves graves in Calcite's per-world plugin storage. Back up the world and the plugin data together. Don't run another plugin that also rewrites death drops.
 
 ## What I tested
 
-On a live Calcite server with two players and a 30-second protection time, then the same steps on a Fabric 26.4 server running Universal Graves 3.14.0 with `universal_graves:protection_time` set to 30:
+With two players on a live Calcite server, then the same steps on a Fabric 26.4 server running Universal Graves 3.14.0 with protection set to 30 seconds:
 
 | Case | Original on Fabric | This port on Calcite |
 | --- | --- | --- |
-| Owner dies with items | Grave made, nothing on the ground | Grave made, nothing on the ground |
-| Another player opens it within 30 seconds | Refused, "Protected for 5s" | Refused, "protected for 26 more seconds" |
-| Owner opens it within 30 seconds | Not tested | Recovers the items |
-| Another player opens it after 30 seconds | Opens and can take the items | Recovers the owner's items |
-| Named sword and diamonds | Not tested | Returned with the name intact |
+| Owner dies with items | Grave with head and "Grave of", items and protection lines; nothing on the ground | The same |
+| Another player clicks it while protected | Nothing happens | Nothing happens |
+| Another player clicks it after protection ends | Opens and can take the items | Takes the items |
+| Protection ends | Owner told it's no longer protected, head becomes a skull | The same |
 
-Not tested yet: a server restart with graves still open, a full inventory, and the per-player limit.
+On Calcite alone, with 120 seconds of protection:
+
+- The owner ran `/graves unprotect 1` twice within 5 seconds. Ten seconds later, still inside the protection time, the other player clicked the grave and got the items, the helmet went onto their head, and the owner was told the grave had been broken.
+- The owner got a compass pointing to the grave after respawning. Right-clicking the grave gave back the items, and the compass and grave both disappeared.
+
+I didn't press the original's "Remove Protection" button on Fabric. Its behaviour here comes from the original's code: a confirm click within 5 seconds, after which anyone can open the grave.
+
+Not tested yet: a server restart with graves still open, a full inventory, the grave limit and a death in the void.
