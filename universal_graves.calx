@@ -1,0 +1,129 @@
+import calcite.{AbiError, BlockPos, GlobalCtx, Player, RegionCtx, World}
+import calcite.attrs.{Owner, Priority, nbt, on, permission, plugin, save}
+import calcite.kit.{CommandInput, Event, Nbt, Part, Text, command_spec, is_command, reply, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.1.0")
+pub struct UniversalGraves {
+    use_graves: UseGraves
+    saved: Saved
+    died: Died
+    commands: Commands
+}
+
+@permission("universal_graves.use")
+pub struct UseGraves {}
+
+pub struct Stack {
+    pub item: Tag
+}
+
+impl Nbt for Stack {
+    fn to_nbt(self) -> Tag {
+        return self.item.copy()
+    }
+
+    fn from_nbt(tag: Tag) -> Stack ! String {
+        let Tag.Compound(fields) = tag else fail "Expected an item compound."
+        let Tag.String(id) = fields.find("id") else fail "Missing item ID."
+        if id.is_empty() or id == "minecraft:air" { fail "Empty item." }
+        return Stack { item: tag.copy() }
+    }
+}
+
+@nbt
+pub struct Grave {
+    pub world: String
+    pub pos: BlockPos
+    pub stacks: List<Stack>
+}
+
+@save(per: Owner.Player)
+pub struct Saved {
+    pub graves: List<Grave> = []
+}
+
+@on("player_death", priority: Priority.Late)
+pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
+    let player = event.player("player") else return
+    let pos = event.get<BlockPos>("pos") else return
+    let stacks = event.get<List<Stack>>("drops") else return
+    if stacks.is_empty() { return }
+    if not (try UseGraves.check(ctx, player)) { return }
+    var saved = try Saved.of(ctx, player)
+    if saved.graves.len() >= 16 { return }
+    let at = try ctx.player_location(player)
+    let world = try ctx.world_name(World { raw: at.world })
+    saved.graves.push(Grave { world: world, pos: pos, stacks: stacks })
+    try saved.put(ctx, player)
+    try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+}
+
+fn run(ctx: RegionCtx, player: Player, list: bool) ! AbiError {
+    var saved = try Saved.of(ctx, player)
+    if saved.graves.is_empty() {
+        try reply(ctx, Text.plain("You have no graves."), false)
+        return
+    }
+    let at = try ctx.player_location(player)
+    let world = try ctx.world_name(World { raw: at.world })
+    var message = String("Your graves (use /grave within 5 blocks):")
+    for index in 0..saved.graves.len() {
+        let grave = saved.graves[index].copy()
+        let pos = grave.pos
+        if list {
+            message.push_str("\n{grave.world} {pos.x} {pos.y} {pos.z} ({grave.stacks.len()} stacks)")
+            continue
+        }
+        if grave.world != world { continue }
+        let dx = at.x - f64(pos.x) - 0.5
+        let dy = at.y - f64(pos.y) - 0.5
+        let dz = at.z - f64(pos.z) - 0.5
+        if dx * dx + dy * dy + dz * dz > 25.0 { continue }
+        let inventory = try ctx.player_inventory(player)
+        var remaining = grave.stacks.len()
+        for slot in 0u32..36u32 {
+            if remaining == 0 { break }
+            if not (try ctx.inventory_get(inventory, slot)).is_empty() { continue }
+            remaining -= 1
+            try ctx.inventory_set(inventory, slot, to_bytes(grave.stacks[remaining].item))
+        }
+        if remaining == grave.stacks.len() {
+            try reply(ctx, Text.plain("Free an inventory slot and use /grave again."), true)
+            return
+        }
+        if remaining == 0 {
+            _ = saved.graves.remove(index)
+        } else {
+            saved.graves[index].stacks = grave.stacks[0..remaining].copy()
+        }
+        try saved.put(ctx, player)
+        try reply(ctx, Text.plain("Recovered {grave.stacks.len() - remaining} stacks. {remaining} left in this grave."), false)
+        return
+    }
+    if list {
+        try reply(ctx, Text.plain(message), false)
+    } else {
+        try reply(ctx, Text.plain("No grave nearby. Use /graves for locations."), true)
+    }
+}
+
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for name in ["grave", "graves"] {
+            _ = try ctx.command_register(command_spec([String(name)], [], 0, "universal_graves.use", "region"))
+        }
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        let player = cmd.sender.player() else return none
+        if let err(error) = run(RegionCtx { token: token }, player, cmd.command == "graves") {
+            return some(error.code)
+        }
+        return some(0)
+    }
+}
