@@ -738,8 +738,34 @@ fn free_slot(ctx: RegionCtx, inventory: Inventory) -> u32? ! AbiError {
     return none
 }
 
-// A click in a grave's menu. None moves items as a chest would: a click on one of the grave's
-// items moves it into the player's inventory, and the bar's buttons do as the original's do.
+// Syncs the current page's slots from the open plugin menu back into the grave's stack list,
+// returning true if any stack was picked up onto the player's cursor.
+fn sync_page_from_menu(ctx: RegionCtx, v: Viewing, grave: mut Placed) -> bool ! AbiError {
+    let start = v.page * PAGE_SIZE
+    let total = i32.wrap(grave.stacks.len())
+    if start >= total { return false }
+    let end = if start + PAGE_SIZE < total { start + PAGE_SIZE } else { total }
+    let menu = Inventory { raw: v.menu }
+    var page_stacks = List<Stack>()
+    for slot in 0..PAGE_SIZE {
+        let bytes = try ctx.inventory_get(menu, u32.wrap(slot))
+        if bytes.is_empty() { continue }
+        let tag = try from_bytes(bytes)
+        page_stacks.push(Stack { item: tag })
+    }
+    let old_page_len = end - start
+    if i32.wrap(page_stacks.len()) == old_page_len { return false }
+    var next = List<Stack>()
+    for k in 0..usize.wrap(start) { next.push(grave.stacks[k].copy()) }
+    for s in page_stacks { next.push(s.copy()) }
+    for k in usize.wrap(end)..grave.stacks.len() { next.push(grave.stacks[k].copy()) }
+    grave.stacks = next
+    return true
+}
+
+// A click in a grave's menu. Left-clicking a grave item with an empty cursor picks it up onto the
+// cursor; shift-clicking moves it into the player's inventory; the bar's buttons do as the
+// original's do.
 @on("inventory_click", priority: Priority.Early)
 pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
@@ -747,10 +773,19 @@ pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
     var v = try Viewing.of(ctx, player)
     if v.menu == 0 or u64.wrap(raw) != v.menu { return }
     let Tag.Int(slot) = e.fields["slot"] else return
+    let Tag.Int(mouse_button) = e.fields["button"] else return
     let Tag.Int(action) = e.fields["action"] else return
+    var has_carried = false
+    if let _ = e.fields.find("carried") { has_carried = true }
     // Clicks in the player's own inventory move their own items, but none that could reach the
     // grave: a shift-click, a drag or a double-click.
     if slot >= PAGE_SIZE + 9 and action != 1 and action != 5 and action != 6 { return }
+    // Left-clicking a grave item with an empty cursor lets vanilla pick it up onto the cursor.
+    if slot >= 0 and slot < PAGE_SIZE and action == 0 and mouse_button == 0 and not has_carried {
+        if not (try ctx.inventory_get(Inventory { raw: v.menu }, u32.wrap(slot))).is_empty() {
+            return
+        }
+    }
     try Event.cancel(ctx, true)
     if slot < 0 or slot >= PAGE_SIZE + 9 { return }
     let world = try ctx.world_by_name(v.world.copy())
@@ -765,8 +800,11 @@ pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.inventory_close(Inventory { raw: v.menu })
         return
     }
+    _ = try sync_page_from_menu(ctx, v, mut index.graves[i])
     if slot < PAGE_SIZE {
-        // One of the grave's items, into the player's inventory.
+        // Shift-click or other non-cursor click on a grave item moves it into the player's
+        // inventory (unless they're holding something on the cursor).
+        if has_carried { return }
         let at = v.page * PAGE_SIZE + slot
         if at >= i32.wrap(index.graves[i].stacks.len()) { return }
         let bag = try ctx.player_inventory(player)
@@ -821,6 +859,17 @@ pub fn menu_closed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Long(raw) = e.fields["inventory"] else return
     let v = try Viewing.of(ctx, player)
     if v.menu != u64.wrap(raw) { return }
+    let world = try ctx.world_by_name(v.world.copy())
+    var index = try Index.of(ctx, world)
+    if let i = find_grave(index, v.grave) {
+        if try sync_page_from_menu(ctx, v, mut index.graves[i]) {
+            let world_name = try ctx.world_name(world)
+            if index.graves[i].stacks.is_empty() {
+                try destroy(ctx, world, world_name, mut index, i, some(player), false)
+            }
+            try index.put(ctx, world)
+        }
+    }
     try Viewing {}.put(ctx, player)
 }
 
@@ -830,7 +879,7 @@ fn refresh_menu(ctx: RegionCtx, player: Player) ! AbiError {
     var v = try Viewing.of(ctx, player)
     if v.menu == 0 { return }
     let world = try ctx.world_by_name(v.world.copy())
-    let index = try Index.of(ctx, world)
+    var index = try Index.of(ctx, world)
     let cfg = try Config.get(ctx)
     let now = try ctx.server_tick()
     let i = find_grave(index, v.grave) else {
@@ -841,11 +890,20 @@ fn refresh_menu(ctx: RegionCtx, player: Player) ! AbiError {
         if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
         return
     }
+    let world_name = try ctx.world_name(world)
+    if try sync_page_from_menu(ctx, v, mut index.graves[i]) {
+        if index.graves[i].stacks.is_empty() {
+            try destroy(ctx, world, world_name, mut index, i, some(player), false)
+            try index.put(ctx, world)
+            if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
+            return
+        }
+        try index.put(ctx, world)
+    }
     if v.confirm != 0 and now - v.confirm > 5 * TICKS_PER_SECOND {
         v.confirm = 0
         try v.put(ctx, player)
     }
-    let world_name = try ctx.world_name(world)
     if let err(_) = render(ctx, v, index.graves[i].copy(), world_name, now, cfg) {
         try Viewing {}.put(ctx, player)
     }

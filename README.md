@@ -17,7 +17,7 @@ Protected for 14m32s
 
 When you respawn you get a compass named "Grave of Steve" that points to it. The compass disappears once the grave is gone.
 
-Right-click your grave to open its menu, a 5-row screen with 36 item slots and a bottom bar: an info sign, Remove Protection (or Break Grave once unprotected, both with a 5-second confirm click), Take All Items and page buttons. Click an item to move it into your inventory, or sneak-click the grave to take everything at once. Armor and other equippable items go back on if that slot is free, and everything else goes into empty inventory slots. Whatever doesn't fit stays in the grave, and the grave disappears once it's empty.
+Right-click your grave to open its menu, a 5-row screen with 36 item slots and a bottom bar: an info sign, Remove Protection (or Break Grave once unprotected, both with a 5-second confirm click), Take All Items and page buttons. Left-click an item to pick it up onto your cursor, shift-click it to move it into your inventory, or sneak-click the grave to take everything at once. Armor and other equippable items go back on if that slot is free, and everything else goes into empty inventory slots. Whatever doesn't fit stays in the grave, and the grave disappears once it's empty.
 
 For the first 15 minutes of server time, only you can open your grave. Other players who click it get nothing. When protection ends you're told `Your grave at x, y, z (Overworld) containing 3 item(s) is no longer protected!`, the head turns into a skeleton skull, and anyone can open it and take the items. If someone else empties or breaks your grave, you're told it `has been broken!`.
 
@@ -80,7 +80,6 @@ Upgrading from 0.1 or 0.2: older graves have no block. They move into the world'
 
 These come from things Calcite's plugin API can't do yet:
 
-- Clicking an item in the grave menu moves it straight into your inventory rather than onto the cursor, because Calcite's click event doesn't say what the cursor holds.
 - No XP is stored in the grave. There's no plugin call to give a player experience, so XP drops the normal vanilla way and the grave shows `XP: 0`.
 - No death message line. Calcite doesn't pass the death message to plugins, so the grave's second line ("Steve was slain by Zombie") is left out.
 
