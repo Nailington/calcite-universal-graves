@@ -104,6 +104,7 @@ pub struct Placed {
     pub owner_name: String
     pub pos: BlockPos
     pub stacks: List<Stack>
+    pub xp: i32 = 0
     pub created: i64
     pub replaced: i32 = -1
     pub protection: bool = true
@@ -242,7 +243,8 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     let player = event.player("player") else return
     let pos = event.get<BlockPos>("pos") else return
     let stacks = event.get<List<Stack>>("drops") else return
-    if stacks.is_empty() { return }
+    let xp = event.get<i32>("xp") ?? 0
+    if stacks.is_empty() and xp <= 0 { return }
     if not (try UseGraves.check(ctx, player)) { return }
     let cfg = try Config.get(ctx)
     if cfg.player_grave_limit == 0 { return }
@@ -261,7 +263,7 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     try ctx.block_set(world, spot, try ctx.block_state_resolve(String("minecraft:barrier")), 3)
     let grave_id = index.next_id
     index.next_id += 1
-    index.graves.push(Placed { id: grave_id, owner_most: id.most, owner_least: id.least, owner_name: name, pos: spot, stacks: stacks, created: now, replaced: i32.wrap(replaced) })
+    index.graves.push(Placed { id: grave_id, owner_most: id.most, owner_least: id.least, owner_name: name, pos: spot, stacks: stacks, xp: xp, created: now, replaced: i32.wrap(replaced) })
     // As the original's `player_grave_limit`: past it, the owner's oldest graves break.
     if cfg.player_grave_limit > 0 {
         var count = 0
@@ -285,6 +287,7 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     last.pending = true
     try last.put(ctx, player)
     try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+    if xp > 0 { try ctx.event_set_field("xp", to_bytes(Tag.Int(0))) }
     try tell(ctx, player, Text.parse("<white>Created grave at <yellow>{position(spot)}</yellow> (<gray>{world_title(world_name)}</gray>)"))
 }
 
@@ -337,6 +340,10 @@ fn slot_for(ctx: RegionCtx, inventory: Inventory, stack: Tag, taken: List<bool>)
 // As the original's `quickEquip`: every stack the player has room for goes back to them. Returns
 // how many stacks are left.
 fn take(ctx: RegionCtx, player: Player, g: mut Placed) -> usize ! AbiError {
+    if g.xp > 0 {
+        try ctx.player_give_experience(player, g.xp)
+        g.xp = 0
+    }
     let inventory = try ctx.player_inventory(player)
     var taken = List<bool>()
     for _ in 0..41 { taken.push(false) }
@@ -490,7 +497,7 @@ fn transformation(scale: f32, y: f32) -> Tag {
 // The original's default model text: whose grave, what's in it and how long it's protected for.
 // Calcite doesn't give plugins the death message, so its line is left out.
 fn label_text(g: Placed, left: i64) -> String {
-    var lines = "<gold>Grave of <yellow>{g.owner_name}</yellow></gold>\n<gray>Items: <white>{g.stacks.len()}</white> XP: <white>0</white></gray>"
+    var lines = "<gold>Grave of <yellow>{g.owner_name}</yellow></gold>\n<gray>Items: <white>{g.stacks.len()}</white> XP: <white>{g.xp}</white></gray>"
     if left != 0 {
         let time = if left < 0 { String("∞") } else { formatted(left) }
         lines.push_str("\n<blue>Protected for <white>{time}</white></blue>")
@@ -685,7 +692,7 @@ fn icon(ctx: RegionCtx, item: str, name: String, lore: List<String>, texture: st
 // The original's grave info lines: where, what's in it, its protection and breaking.
 fn info_lines(g: Placed, world_name: String, left: i64) -> (String, List<String>) {
     let protection = if left == 0 { String("<blue>Not protected!") } else if left < 0 { String("<blue>Protected for <white>∞") } else { "<blue>Protected for <white>{formatted(left)}" }
-    return ("{position(g.pos)} <gray>({world_title(world_name)})", ["<gray>Items: <white>{g.stacks.len()}</white> XP: <white>0", protection, String("<red>Breaks in <white>∞")])
+    return ("{position(g.pos)} <gray>({world_title(world_name)})", ["<gray>Items: <white>{g.stacks.len()}</white> XP: <white>{g.xp}", protection, String("<red>Breaks in <white>∞")])
 }
 
 fn find_grave(index: Index, id: i64) -> usize? {
@@ -1012,7 +1019,7 @@ fn entry(g: Placed, world_name: String, now: i64, cfg: Config, number: usize, wi
     let left = protection_left(g, now, cfg.non_owner_protection_time)
     let owner = if with_owner { "<dark_gray>[<white>{g.owner_name}</white>]</dark_gray> " } else { String() }
     let state = if left == 0 { String("<blue>Not protected!</blue>") } else if left < 0 { String("<blue>Protected for <white>∞</white></blue>") } else { "<blue>Protected for <white>{formatted(left)}</white></blue>" }
-    return "<white>#{number}</white> {owner}{position(g.pos)} <gray>({world_title(world_name)})</gray>\n  <gray>Items: <white>{g.stacks.len()}</white> XP: <white>0</white></gray>\n  {state}\n  <red>Breaks in <white>∞</white></red>"
+    return "<white>#{number}</white> {owner}{position(g.pos)} <gray>({world_title(world_name)})</gray>\n  <gray>Items: <white>{g.stacks.len()}</white> XP: <white>{g.xp}</white></gray>\n  {state}\n  <red>Breaks in <white>∞</white></red>"
 }
 
 fn list(ctx: RegionCtx, player: Player, world: World, world_name: String, all: bool) ! AbiError {

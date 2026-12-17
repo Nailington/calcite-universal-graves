@@ -80,7 +80,6 @@ Upgrading from 0.1 or 0.2: older graves have no block. They move into the world'
 
 These come from things Calcite's plugin API can't do yet:
 
-- No XP is stored in the grave. There's no plugin call to give a player experience, so XP drops the normal vanilla way and the grave shows `XP: 0`.
 - No death message line. Calcite doesn't pass the death message to plugins, so the grave's second line ("Steve was slain by Zombie") is left out.
 
 And a few smaller ones:
