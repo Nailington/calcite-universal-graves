@@ -7,7 +7,7 @@ import std.nbt.{Tag}
 // barrier blocks with a head and text shown above them, protected for the owner for a while, and
 // taken back by clicking them.
 
-@plugin(id: "universal_graves", name: "Universal Graves", version: "0.4.0")
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.4.1")
 pub struct UniversalGraves {
     use_graves: UseGraves
     open_others: OpenOthers
@@ -16,6 +16,8 @@ pub struct UniversalGraves {
     legacy: Saved
     last: LastGrave
     index: Index
+    tally: Tally
+    warned: Warned
     refresh: Refresh
     notice: Notice
     beat: Beat
@@ -95,7 +97,8 @@ pub struct LastGrave {
 
 // A grave in its world's index. `replaced` is the block state the barrier took the place of,
 // `head` and `label` the objects shown above it, `confirm` the tick `/graves unprotect` was last
-// asked for it, and `notified` whether its owner was told its protection ended.
+// asked for it, `notified` whether its owner was told its protection ended, and `sent` what its head and
+// text last showed.
 @nbt
 pub struct Placed {
     pub id: i64 = 0
@@ -113,6 +116,7 @@ pub struct Placed {
     pub head: u64 = 0
     pub label: u64 = 0
     pub shown: i64 = 0
+    pub sent: String = String()
 }
 
 @save(per: Owner.World)
@@ -121,11 +125,45 @@ pub struct Index {
     pub next_id: i64 = 1
 }
 
+// How many graves a world has, kept beside its index so that handlers that fire for every block a
+// player breaks or clicks can tell there's nothing to look at without loading the whole index. -1
+// is a world saved before this record existed; the first look at its index fills it in.
+@save(per: Owner.World)
+pub struct Tally {
+    pub graves: i32 = -1
+}
+
+// The tick a player was last warned about a failure of the plugin's once-a-second upkeep, so that a
+// failure that repeats is logged once in a while, not every second.
+@session(per: Owner.Player)
+pub struct Warned {
+    pub until: i64 = 0
+}
+
 const TICKS_PER_SECOND: i64 = 20
+// How long, in ticks, a failure that repeats stays quiet after it's logged.
+const WARN_QUIET: i64 = 300 * TICKS_PER_SECOND
+// The most graves' heads and text one player is sent updates for in one refresh.
+const MAX_SHOWN: i32 = 64
 // How far away, across, a player is shown graves' heads and text, in blocks.
 const SHOW_RANGE: f64 = 64.0
 // The original's `universal_graves:replaceable` block tag, and air.
 const REPLACEABLE: [str; 44] = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:fire", "minecraft:soul_fire", "minecraft:snow", "minecraft:short_grass", "minecraft:tall_grass", "minecraft:seagrass", "minecraft:tall_seagrass", "minecraft:glow_lichen", "minecraft:moss_carpet", "minecraft:large_fern", "minecraft:fern", "minecraft:lava", "minecraft:water", "minecraft:dandelion", "minecraft:poppy", "minecraft:blue_orchid", "minecraft:allium", "minecraft:azure_bluet", "minecraft:red_tulip", "minecraft:orange_tulip", "minecraft:white_tulip", "minecraft:pink_tulip", "minecraft:oxeye_daisy", "minecraft:cornflower", "minecraft:lily_of_the_valley", "minecraft:wither_rose", "minecraft:torchflower", "minecraft:sunflower", "minecraft:lilac", "minecraft:rose_bush", "minecraft:peony", "minecraft:pitcher_plant", "minecraft:pink_petals", "minecraft:wildflowers", "minecraft:open_eyeblossom", "minecraft:closed_eyeblossom", "minecraft:cactus_flower", "minecraft:flowering_azalea", "minecraft:mangrove_propagule", "minecraft:chorus_flower", "minecraft:spore_blossom"]
+
+// Whether `world` has any grave. A world without the tally yet is counted from its index once.
+fn has_graves(ctx: RegionCtx, world: World) -> bool ! AbiError {
+    let t = try Tally.of(ctx, world)
+    if t.graves >= 0 { return t.graves > 0 }
+    let index = try Index.of(ctx, world)
+    try Tally { graves: i32.wrap(index.graves.len()) }.put(ctx, world)
+    return not index.graves.is_empty()
+}
+
+// Saves `world`'s index and, with it, how many graves it holds.
+fn store(ctx: RegionCtx, world: World, index: Index) ! AbiError {
+    try index.put(ctx, world)
+    try Tally { graves: i32.wrap(index.graves.len()) }.put(ctx, world)
+}
 
 fn owns(g: Placed, most: u64, least: u64) -> bool {
     return g.owner_most == most and g.owner_least == least
@@ -133,9 +171,13 @@ fn owns(g: Placed, most: u64, least: u64) -> bool {
 
 // Seconds of protection left on `g` at tick `now`: 0 once anyone may open it, -1 for always.
 fn protection_left(g: Placed, now: i64, seconds: i32) -> i64 {
-    if not g.protection { return 0 }
+    return left_of(g.protection, g.created, now, seconds)
+}
+
+fn left_of(protection: bool, created: i64, now: i64, seconds: i32) -> i64 {
+    if not protection { return 0 }
     if seconds < 0 { return -1 }
-    let left = g.created + i64(seconds) * TICKS_PER_SECOND - now
+    let left = created + i64(seconds) * TICKS_PER_SECOND - now
     if left <= 0 { return 0 }
     return (left + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND
 }
@@ -280,7 +322,7 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
             i += 1
         }
     }
-    try index.put(ctx, world)
+    try store(ctx, world, index)
     var last = try LastGrave.of(ctx, player)
     last.world = world_name.copy()
     last.id = grave_id
@@ -407,6 +449,7 @@ pub fn used(ctx: RegionCtx, event: Event) ! AbiError {
     let pos = event.get<BlockPos>("pos") else return
     let at = try ctx.player_location(player)
     let world = World { raw: at.world }
+    if not (try has_graves(ctx, world)) { return }
     var index = try Index.of(ctx, world)
     let i = find_at(index, pos) else return
     let holding = event.fields.contains(String("item"))
@@ -429,7 +472,7 @@ pub fn used(ctx: RegionCtx, event: Event) ! AbiError {
     if left == 0 {
         try destroy(ctx, world, world_name, mut index, i, some(player), false)
     }
-    try index.put(ctx, world)
+    try store(ctx, world, index)
 }
 
 // Breaking a grave, as the original's `playerWillDestroy`. A barrier only breaks in creative.
@@ -439,6 +482,7 @@ pub fn broken(ctx: RegionCtx, event: Event) ! AbiError {
     let pos = event.get<BlockPos>("pos") else return
     let at = try ctx.player_location(player)
     let world = World { raw: at.world }
+    if not (try has_graves(ctx, world)) { return }
     var index = try Index.of(ctx, world)
     let i = find_at(index, pos) else return
     let cfg = try Config.get(ctx)
@@ -457,7 +501,7 @@ pub fn broken(ctx: RegionCtx, event: Event) ! AbiError {
     if not cfg.restore_replaced_block_after_player_breaking {
         try ctx.block_set(world, pos, try ctx.block_state_resolve(String("minecraft:air")), 3)
     }
-    try index.put(ctx, world)
+    try store(ctx, world, index)
 }
 
 // --- what players see ------------------------------------------------------------------------
@@ -522,34 +566,46 @@ fn update_failed(ctx: RegionCtx, o: u64, body: List<u8>) -> bool {
     }
 }
 
-// Makes or updates grave `i`'s head and text, at most once a second, and shows them to `player`.
-fn show(ctx: RegionCtx, world_name: String, index: mut Index, i: usize, player: Player, now: i64, cfg: Config) ! AbiError {
-    let left = protection_left(index.graves[i], now, cfg.non_owner_protection_time)
-    let g = index.graves[i].copy()
-    let fresh = now - g.shown >= TICKS_PER_SECOND
-    var head = LinkedMap<String, Tag>()
-    head.insert(String("item"), head_item(g, left != 0))
-    head.insert(String("transformation"), transformation(0.8f32, 0.0f32))
-    var label = LinkedMap<String, Tag>()
-    let text = try Text.parse(label_text(g, left)).component(ctx)
-    label.insert(String("text"), try from_bytes(text))
-    label.insert(String("billboard"), Tag.String(String("center")))
-    label.insert(String("shadow"), Tag.Byte(1))
-    var brightness = LinkedMap<String, Tag>()
-    brightness.insert(String("block"), Tag.Int(15))
-    brightness.insert(String("sky"), Tag.Int(15))
-    label.insert(String("brightness"), Tag.Compound(brightness))
-    let head_spec = object_spec(world_name.copy(), g, "minecraft:item_display", head, 0.5)
-    let label_spec = object_spec(world_name.copy(), g, "minecraft:text_display", label, 1.2)
-    if g.head == 0 or (fresh and update_failed(ctx, g.head, head_spec.copy())) {
-        index.graves[i].head = (try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, head_spec)).raw
+// Makes or updates grave `i`'s head and text when what they show changed, and shows them to
+// `player`. Returns whether the grave's record changed and needs saving.
+fn show(ctx: RegionCtx, world_name: String, index: mut Index, i: usize, player: Player, left: i64) -> bool ! AbiError {
+    let signature = "{left != 0}|{label_text(index.graves[i], left)}"
+    var changed = false
+    if index.graves[i].head == 0 or index.graves[i].label == 0 or index.graves[i].sent != signature {
+        let g = index.graves[i].copy()
+        var head = LinkedMap<String, Tag>()
+        head.insert(String("item"), head_item(g, left != 0))
+        head.insert(String("transformation"), transformation(0.8f32, 0.0f32))
+        var label = LinkedMap<String, Tag>()
+        let text = try Text.parse(label_text(g, left)).component(ctx)
+        label.insert(String("text"), try from_bytes(text))
+        label.insert(String("billboard"), Tag.String(String("center")))
+        label.insert(String("shadow"), Tag.Byte(1))
+        var brightness = LinkedMap<String, Tag>()
+        brightness.insert(String("block"), Tag.Int(15))
+        brightness.insert(String("sky"), Tag.Int(15))
+        label.insert(String("brightness"), Tag.Compound(brightness))
+        let head_spec = object_spec(world_name.copy(), g, "minecraft:item_display", head, 0.5)
+        let label_spec = object_spec(world_name.copy(), g, "minecraft:text_display", label, 1.2)
+        if g.head == 0 or update_failed(ctx, g.head, head_spec.copy()) {
+            index.graves[i].head = (try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, head_spec)).raw
+        }
+        if g.label == 0 or update_failed(ctx, g.label, label_spec.copy()) {
+            index.graves[i].label = (try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, label_spec)).raw
+        }
+        index.graves[i].sent = signature
+        changed = true
     }
-    if g.label == 0 or (fresh and update_failed(ctx, g.label, label_spec.copy())) {
-        index.graves[i].label = (try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, label_spec)).raw
+    // An object a restart left behind can't be shown: it's made again.
+    if let err(_) = ctx.virtual_show(VirtualObject { raw: index.graves[i].head }, player) {
+        changed = true
+        index.graves[i].sent = String()
     }
-    if fresh { index.graves[i].shown = now }
-    if let err(_) = ctx.virtual_show(VirtualObject { raw: index.graves[i].head }, player) {}
-    if let err(_) = ctx.virtual_show(VirtualObject { raw: index.graves[i].label }, player) {}
+    if let err(_) = ctx.virtual_show(VirtualObject { raw: index.graves[i].label }, player) {
+        changed = true
+        index.graves[i].sent = String()
+    }
+    return changed
 }
 
 // A message for a player, told in the region holding them.
@@ -580,44 +636,64 @@ pub fn beat(ctx: GlobalCtx) ! AbiError {
 
 pub fn refreshed(ctx: RegionCtx, m: Refresh) ! AbiError {
     let player = Player { raw: m.player }
+    if let err(e) = refresh_one(ctx, player) {
+        upkeep_failed(ctx, player, "refreshing graves", e)
+    }
+}
+
+fn refresh_one(ctx: RegionCtx, player: Player) ! AbiError {
     let at = try ctx.player_location(player)
     let world = World { raw: at.world }
     let world_name = try ctx.world_name(world)
+    // Most worlds have no graves, and then there's no index to load.
+    if not (try has_graves(ctx, world)) {
+        compasses(ctx, player, world_name, Index {})
+        return
+    }
     let id = try ctx.player_uuid(player)
     let cfg = try Config.get(ctx)
     let now = try ctx.server_tick()
     var index = try Index.of(ctx, world)
-    if index.graves.is_empty() {
-        compasses(ctx, player, world_name, index)
-        return
-    }
+    var changed = false
+    var shown = 0
     for i in 0..index.graves.len() {
-        let g = index.graves[i].copy()
-        let dx = at.x - f64(g.pos.x)
-        let dz = at.z - f64(g.pos.z)
-        if dx * dx + dz * dz <= SHOW_RANGE * SHOW_RANGE {
-            try show(ctx, world_name.copy(), mut index, i, player, now, cfg)
+        let pos = index.graves[i].pos
+        let left = left_of(index.graves[i].protection, index.graves[i].created, now, cfg.non_owner_protection_time)
+        let dx = at.x - f64(pos.x)
+        let dz = at.z - f64(pos.z)
+        if shown < MAX_SHOWN and dx * dx + dz * dz <= SHOW_RANGE * SHOW_RANGE {
+            shown += 1
+            if try show(ctx, world_name.copy(), mut index, i, player, left) { changed = true }
         }
-        if owns(g, id.most, id.least) and not g.notified and protection_left(g, now, cfg.non_owner_protection_time) == 0 {
+        if left == 0 and not index.graves[i].notified and owns(index.graves[i], id.most, id.least) {
             index.graves[i].notified = true
-            try tell(ctx, player, Text.parse("<red>Your grave at <gold>{position(g.pos)}</gold> (<white>{world_title(world_name)}</white>) containing <yellow>{g.stacks.len()}</yellow> item(s) is no longer protected!"))
+            changed = true
+            try tell(ctx, player, Text.parse("<red>Your grave at <gold>{position(pos)}</gold> (<white>{world_title(world_name)}</white>) containing <yellow>{index.graves[i].stacks.len()}</yellow> item(s) is no longer protected!"))
         }
     }
-    try index.put(ctx, world)
+    if changed { try index.put(ctx, world) }
     compasses(ctx, player, world_name, index)
+}
+
+// Logs a failure of the once-a-second upkeep, at most once every 5 minutes for a player. A player who
+// is dead, changing worlds or leaving has no inventory or entity to use for the moment, which isn't
+// worth a line.
+fn upkeep_failed(ctx: RegionCtx, player: Player, what: str, e: AbiError) {
+    let name = e.name()
+    if name == "stale_handle" or name == "out_of_region" { return }
+    let ok(now) = ctx.server_tick() else return
+    let ok(w) = Warned.of(ctx, player) else return
+    if now < w.until { return }
+    let quiet = Warned { until: now + WARN_QUIET }
+    if let err(_) = quiet.put(ctx, player) { return }
+    if let err(_) = ctx.log(LOG_LEVEL_WARN, "{what} failed: {name}") {}
 }
 
 // Compass upkeep never stops the rest of a refresh from saving.
 fn compasses(ctx: RegionCtx, player: Player, world_name: String, index: Index) {
-    if let err(e) = refresh_menu(ctx, player) {
-        if let err(_) = ctx.log(LOG_LEVEL_WARN, "refreshing the menu failed: {e.name()}") {}
-    }
-    if let err(e) = give_compass(ctx, player, world_name.copy(), index) {
-        if let err(_) = ctx.log(LOG_LEVEL_WARN, "giving the compass failed: {e.name()}") {}
-    }
-    if let err(e) = drop_stale_compasses(ctx, player, world_name, index) {
-        if let err(_) = ctx.log(LOG_LEVEL_WARN, "compass upkeep failed: {e.name()}") {}
-    }
+    if let err(e) = refresh_menu(ctx, player) { upkeep_failed(ctx, player, "refreshing the menu", e) }
+    if let err(e) = give_compass(ctx, player, world_name.copy(), index) { upkeep_failed(ctx, player, "giving the compass", e) }
+    if let err(e) = drop_stale_compasses(ctx, player, world_name, index) { upkeep_failed(ctx, player, "compass upkeep", e) }
 }
 
 // --- the grave menu --------------------------------------------------------------------------
@@ -831,7 +907,7 @@ pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
             } else {
                 let world_name = try ctx.world_name(world)
                 try destroy(ctx, world, world_name, mut index, i, some(player), true)
-                try index.put(ctx, world)
+                try store(ctx, world, index)
                 try ctx.inventory_close(Inventory { raw: v.menu })
                 return
             }
@@ -849,13 +925,13 @@ pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
     let world_name = try ctx.world_name(world)
     if index.graves[i].stacks.is_empty() {
         try destroy(ctx, world, world_name, mut index, i, some(player), false)
-        try index.put(ctx, world)
+        try store(ctx, world, index)
         try ctx.inventory_close(Inventory { raw: v.menu })
         return
     }
     let pages = (i32.wrap(index.graves[i].stacks.len()) + PAGE_SIZE - 1) / PAGE_SIZE
     if v.page >= pages { v.page = pages - 1 }
-    try index.put(ctx, world)
+    try store(ctx, world, index)
     try v.put(ctx, player)
     try render(ctx, v, index.graves[i].copy(), world_name, now, cfg)
 }
@@ -874,7 +950,7 @@ pub fn menu_closed(ctx: RegionCtx, e: Event) ! AbiError {
             if index.graves[i].stacks.is_empty() {
                 try destroy(ctx, world, world_name, mut index, i, some(player), false)
             }
-            try index.put(ctx, world)
+            try store(ctx, world, index)
         }
     }
     try Viewing {}.put(ctx, player)
@@ -901,11 +977,11 @@ fn refresh_menu(ctx: RegionCtx, player: Player) ! AbiError {
     if try sync_page_from_menu(ctx, v, mut index.graves[i]) {
         if index.graves[i].stacks.is_empty() {
             try destroy(ctx, world, world_name, mut index, i, some(player), false)
-            try index.put(ctx, world)
+            try store(ctx, world, index)
             if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
             return
         }
-        try index.put(ctx, world)
+        try store(ctx, world, index)
     }
     if v.confirm != 0 and now - v.confirm > 5 * TICKS_PER_SECOND {
         v.confirm = 0
@@ -941,9 +1017,9 @@ fn compass_for(ctx: RegionCtx, world_name: String, g: Placed) -> List<u8> ! AbiE
 // unless they still carry one. Done from the refresh, since the respawn event comes before the
 // player is back.
 fn give_compass(ctx: RegionCtx, player: Player, world_name: String, index: Index) ! AbiError {
-    let cfg = try Config.get(ctx)
     var last = try LastGrave.of(ctx, player)
     if not last.pending { return }
+    let cfg = try Config.get(ctx)
     let snap = try ctx.entity_snapshot(try ctx.player_entity(player))
     if snap.health <= 0.0f32 { return }
     last.pending = false
@@ -962,11 +1038,11 @@ fn give_compass(ctx: RegionCtx, player: Player, world_name: String, index: Index
 
 // As the original's compass, which removes itself once its grave is gone.
 fn drop_stale_compasses(ctx: RegionCtx, player: Player, world_name: String, index: Index) ! AbiError {
-    let custom = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, String("minecraft:custom_data"))
     let inventory = try ctx.player_inventory(player)
+    let custom = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, String("minecraft:custom_data"))
     for slot in 0u32..41u32 {
         let stack = try ctx.inventory_get(inventory, slot)
-        if stack.is_empty() { continue }
+        if stack.is_empty() or not marked(stack) { continue }
         let data = try ctx.item_component(stack, custom)
         if data.is_empty() { continue }
         let ok(Tag.Compound(fields)) = from_bytes(data) else continue
@@ -979,6 +1055,21 @@ fn drop_stale_compasses(ctx: RegionCtx, player: Player, world_name: String, inde
         }
         if not present { try ctx.inventory_set(inventory, slot, []) }
     }
+}
+
+// Whether a stack's bytes name the compass mark at all, so most stacks are passed over without
+// reading their components.
+fn marked(stack: List<u8>) -> bool {
+    let n = COMPASS_MARK.len()
+    if stack.len() < n { return false }
+    var at = 0usize
+    while at + n <= stack.len() {
+        var k = 0usize
+        while k < n and stack[at + k] == COMPASS_MARK.byte_at(k) { k += 1 }
+        if k == n { return true }
+        at += 1
+    }
+    return false
 }
 
 fn item_target(ctx: RegionCtx, stack: List<u8>) -> String? {
@@ -1010,7 +1101,7 @@ fn migrate(ctx: RegionCtx, player: Player, world: World, world_name: String) ! A
         index.next_id += 1
     }
     legacy.graves = kept
-    try index.put(ctx, world)
+    try store(ctx, world, index)
     try legacy.put(ctx, player)
 }
 
@@ -1059,14 +1150,14 @@ fn unprotect(ctx: RegionCtx, player: Player, world: World, number: i32) ! AbiErr
         }
         if now - index.graves[i].confirm > 5 * TICKS_PER_SECOND {
             index.graves[i].confirm = now
-            try index.put(ctx, world)
+            try store(ctx, world, index)
             try reply(ctx, Text.parse("<red>Remove Protection</red>\n<dark_red><bold>You can't reverse this action!</bold></dark_red>\n<white>Run /graves unprotect {number} again to confirm</white>"), false)
             return
         }
         index.graves[i].protection = false
         index.graves[i].confirm = 0
         index.graves[i].shown = 0
-        try index.put(ctx, world)
+        try store(ctx, world, index)
         try reply(ctx, Text.parse("<white>Removed the protection of grave #{number}.</white>"), false)
         return
     }
