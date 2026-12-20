@@ -17,7 +17,7 @@ Protected for 14m32s
 
 When you respawn you get a compass named "Grave of Steve" that points to it. The compass disappears once the grave is gone.
 
-Right-click your grave to open its menu, a 5-row screen with 36 item slots and a bottom bar: an info sign, Remove Protection (or Break Grave once unprotected, both with a 5-second confirm click), Take All Items and page buttons. Left-click an item to pick it up onto your cursor, shift-click it to move it into your inventory, or sneak-click the grave to take everything at once. Armor and other equippable items go back on if that slot is free, and everything else goes into empty inventory slots. Whatever doesn't fit stays in the grave, and the grave disappears once it's empty.
+Right-click your grave to open its menu, a 5-row screen with 36 item slots and a bottom bar: an info sign, Remove Protection (or Break Grave once unprotected, both with a 5-second confirm click), Take All Items and page buttons. Left-click or shift-left-click an item to move the stack into an empty inventory slot, or sneak-click the grave to take everything at once. Armor and other equippable items go back on if that slot is free, and everything else goes into empty inventory slots. Whatever doesn't fit stays in the grave, and the grave disappears once it's empty.
 
 For the first 15 minutes of server time, only you can open your grave. Other players who click it get nothing. When protection ends you're told `Your grave at x, y, z (Overworld) containing 3 item(s) is no longer protected!`, the head turns into a skeleton skull, and anyone can open it and take the items. If someone else empties or breaks your grave, you're told it `has been broken!`.
 
@@ -52,7 +52,7 @@ Like the original, protection counts server ticks, so time doesn't pass while th
 ## Build
 
 > [!NOTE]
-> This plugin needs Calcite plugin API additions that aren't merged upstream yet (`player_death` event 53 and plugin virtual menus). Until they land, build Calcite from the [`plugin-ports-preview`](https://github.com/Nailington/calcite/tree/plugin-ports-preview) branch. Both the server and the SDK you build against need those patches.
+> Requires upstream Calcite plugin API 1.4 or newer for tracked virtual menus. Built against upstream `acc7ed480` (SDK 1.5). No fork is required.
 
 You need that Calcite checkout next to this one at `../calcite`, a [Calx](https://calxlang.com) nightly and LLVM's `wasm-ld` on your PATH. On Windows the Calx toolchain ships `ld.lld.exe` but not `wasm-ld`; copying `ld.lld.exe` to `wasm-ld.exe` somewhere on your PATH works.
 
@@ -92,7 +92,11 @@ And a few smaller ones:
 
 The plugin saves graves in Calcite's per-world plugin storage. Back up the world and the plugin data together. Don't run another plugin that also rewrites death drops.
 
-## What I tested
+## Verification
+
+Version 0.5.0 passed a WASM load and event-registration check against a mock host. The live tests below used the previous fork-based menu implementation. Retest item transfers, full inventories, two simultaneous viewers and menu closure before deploying the upstream port.
+
+### Earlier live tests
 
 With two players on a live Calcite server, then the same steps on a Fabric 26.4 server running Universal Graves 3.14.0 with protection set to 30 seconds:
 

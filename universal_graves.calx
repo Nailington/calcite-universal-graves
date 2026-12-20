@@ -1,4 +1,4 @@
-import calcite.{AbiError, BlockPos, GlobalCtx, Inventory, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, Uuid, VIRTUAL_KIND_FAKE_ENTITY, Vec3, VirtualObject, World}
+import calcite.{AbiError, BlockPos, GlobalCtx, Inventory, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, Uuid, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_OPENED, Vec3, VirtualObject, World}
 import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, save, session}
 import calcite.kit.{CommandInput, Delivery, Event, Nbt, Part, Text, To, arg_spec, arg_text, arg_value, command_spec, from_bytes, is_command, parser_of, reply, tell, to_bytes}
 import std.nbt.{Tag}
@@ -7,7 +7,7 @@ import std.nbt.{Tag}
 // barrier blocks with a head and text shown above them, protected for the owner for a while, and
 // taken back by clicking them.
 
-@plugin(id: "universal_graves", name: "Universal Graves", version: "0.4.1")
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.5.0", api: "1.4")
 pub struct UniversalGraves {
     use_graves: UseGraves
     open_others: OpenOthers
@@ -25,8 +25,7 @@ pub struct UniversalGraves {
     used: Used
     broken: Broken
     viewing: Viewing
-    menu_clicked: MenuClicked
-    menu_closed: MenuClosed
+    menu_event: MenuEvent
     commands: Commands
 }
 
@@ -441,8 +440,6 @@ fn destroy(ctx: RegionCtx, world: World, world_name: String, index: mut Index, i
     }
 }
 
-// Right-clicking a grave, as the original's `useWithoutItem`. With no grave menu on Calcite, a
-// click takes the items, as the original's sneak-click does.
 @on("player_interact_block", priority: Priority.Early)
 pub fn used(ctx: RegionCtx, event: Event) ! AbiError {
     let player = event.player("player") else return
@@ -691,7 +688,13 @@ fn upkeep_failed(ctx: RegionCtx, player: Player, what: str, e: AbiError) {
 
 // Compass upkeep never stops the rest of a refresh from saving.
 fn compasses(ctx: RegionCtx, player: Player, world_name: String, index: Index) {
-    if let err(e) = refresh_menu(ctx, player) { upkeep_failed(ctx, player, "refreshing the menu", e) }
+    if let err(e) = refresh_menu(ctx, player) {
+        if e.name() == "stale_handle" {
+            let empty = Viewing {}
+            if let err(_) = empty.put(ctx, player) {}
+        }
+        upkeep_failed(ctx, player, "refreshing the menu", e)
+    }
     if let err(e) = give_compass(ctx, player, world_name.copy(), index) { upkeep_failed(ctx, player, "giving the compass", e) }
     if let err(e) = drop_stale_compasses(ctx, player, world_name, index) { upkeep_failed(ctx, player, "compass upkeep", e) }
 }
@@ -709,11 +712,12 @@ const TEX_NEXT_PAGE_BLOCKED: str = "ewogICJ0aW1lc3RhbXAiIDogMTY0MDYxNjExMDQ4OCwK
 const TEX_PREVIOUS_PAGE: str = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvMzEwODI5OGZmMmIyNjk1MWQ2ODNlNWFkZTQ2YTQyZTkwYzJmN2M3ZGQ0MWJhYTkwOGJjNTg1MmY4YzMyZTU4MyJ9fX0"
 const TEX_PREVIOUS_PAGE_BLOCKED: str = "ewogICJ0aW1lc3RhbXAiIDogMTY0MDYxNjE5MjE0MiwKICAicHJvZmlsZUlkIiA6ICJmMjc0YzRkNjI1MDQ0ZTQxOGVmYmYwNmM3NWIyMDIxMyIsCiAgInByb2ZpbGVOYW1lIiA6ICJIeXBpZ3NlbCIsCiAgInNpZ25hdHVyZVJlcXVpcmVkIiA6IHRydWUsCiAgInRleHR1cmVzIiA6IHsKICAgICJTS0lOIiA6IHsKICAgICAgInVybCIgOiAiaHR0cDovL3RleHR1cmVzLm1pbmVjcmFmdC5uZXQvdGV4dHVyZS81MDgyMGY3NmUzZTA0MWM3NWY3NmQwZjMwMTIzMmJkZjQ4MzIxYjUzNGZlNmE4NTljY2I4NzNkMjk4MWE5NjIzIiwKICAgICAgIm1ldGFkYXRhIiA6IHsKICAgICAgICAibW9kZWwiIDogInNsaW0iCiAgICAgIH0KICAgIH0KICB9Cn0="
 
-// The grave menu a player has open: its handle, the grave's world and ID, the page shown, and the
+// The grave menu a player has open: its view ID, the grave's world and ID, the page shown, and the
 // tick its protection or breaking button was first clicked, 0 if it wasn't.
 @session(per: Owner.Player)
 pub struct Viewing {
-    pub menu: u64 = 0
+    pub view: i64 = 0
+    pub opened: bool = false
     pub world: String = String()
     pub grave: i64 = 0
     pub page: i32 = 0
@@ -779,8 +783,7 @@ fn find_grave(index: Index, id: i64) -> usize? {
 }
 
 // Fills the menu `v` names with grave `g`'s page and the bar, as the original's `updateDisplay`.
-fn render(ctx: RegionCtx, v: Viewing, g: Placed, world_name: String, now: i64, cfg: Config) ! AbiError {
-    let menu = Inventory { raw: v.menu }
+fn render(ctx: RegionCtx, menu: Inventory, v: Viewing, g: Placed, world_name: String, now: i64, cfg: Config) ! AbiError {
     let first = v.page * PAGE_SIZE
     for n in 0..PAGE_SIZE {
         let at = first + n
@@ -807,10 +810,11 @@ fn open_menu(ctx: RegionCtx, player: Player, world_name: String, g: Placed, page
     let kind = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x5"))
     let title = try Text.parse("{g.owner_name}'s grave").component(ctx)
     let menu = try ctx.inventory_open_virtual(player, kind, title)
-    let v = Viewing { menu: menu.raw, world: world_name.copy(), grave: g.id, page: page }
+    let view = try ctx.inventory_track_virtual(menu, g.id)
+    let v = Viewing { view: view, world: world_name.copy(), grave: g.id, page: page }
     try v.put(ctx, player)
     let cfg = try Config.get(ctx)
-    try render(ctx, v, g, world_name, try ctx.server_tick(), cfg)
+    try render(ctx, menu, v, g, world_name, try ctx.server_tick(), cfg)
 }
 
 // The first empty slot of a player's hotbar and main inventory.
@@ -821,73 +825,41 @@ fn free_slot(ctx: RegionCtx, inventory: Inventory) -> u32? ! AbiError {
     return none
 }
 
-// Syncs the current page's slots from the open plugin menu back into the grave's stack list,
-// returning true if any stack was picked up onto the player's cursor.
-fn sync_page_from_menu(ctx: RegionCtx, v: Viewing, grave: mut Placed) -> bool ! AbiError {
-    let start = v.page * PAGE_SIZE
-    let total = i32.wrap(grave.stacks.len())
-    if start >= total { return false }
-    let end = if start + PAGE_SIZE < total { start + PAGE_SIZE } else { total }
-    let menu = Inventory { raw: v.menu }
-    var page_stacks = List<Stack>()
-    for slot in 0..PAGE_SIZE {
-        let bytes = try ctx.inventory_get(menu, u32.wrap(slot))
-        if bytes.is_empty() { continue }
-        let tag = try from_bytes(bytes)
-        page_stacks.push(Stack { item: tag })
-    }
-    let old_page_len = end - start
-    if i32.wrap(page_stacks.len()) == old_page_len { return false }
-    var next = List<Stack>()
-    for k in 0..usize.wrap(start) { next.push(grave.stacks[k].copy()) }
-    for s in page_stacks { next.push(s.copy()) }
-    for k in usize.wrap(end)..grave.stacks.len() { next.push(grave.stacks[k].copy()) }
-    grave.stacks = next
-    return true
-}
-
-// A click in a grave's menu. Left-clicking a grave item with an empty cursor picks it up onto the
-// cursor; shift-clicking moves it into the player's inventory; the bar's buttons do as the
-// original's do.
-@on("inventory_click", priority: Priority.Early)
-pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
+@on("virtual_menu")
+pub fn menu_event(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
-    let Tag.Long(raw) = e.fields["inventory"] else return
+    let Tag.Long(view) = e.fields["view"] else return
+    let Tag.Int(phase) = e.fields["phase"] else return
     var v = try Viewing.of(ctx, player)
-    if v.menu == 0 or u64.wrap(raw) != v.menu { return }
-    let Tag.Int(slot) = e.fields["slot"] else return
-    let Tag.Int(mouse_button) = e.fields["button"] else return
-    let Tag.Int(action) = e.fields["action"] else return
-    var has_carried = false
-    if let _ = e.fields.find("carried") { has_carried = true }
-    // Clicks in the player's own inventory move their own items, but none that could reach the
-    // grave: a shift-click, a drag or a double-click.
-    if slot >= PAGE_SIZE + 9 and action != 1 and action != 5 and action != 6 { return }
-    // Left-clicking a grave item with an empty cursor lets vanilla pick it up onto the cursor.
-    if slot >= 0 and slot < PAGE_SIZE and action == 0 and mouse_button == 0 and not has_carried {
-        if not (try ctx.inventory_get(Inventory { raw: v.menu }, u32.wrap(slot))).is_empty() {
-            return
-        }
+    if v.view == 0 or v.view != view { return }
+    if u32.wrap(phase) == VIRTUAL_MENU_PHASE_OPENED {
+        v.opened = true
+        try v.put(ctx, player)
+        return
     }
-    try Event.cancel(ctx, true)
-    if slot < 0 or slot >= PAGE_SIZE + 9 { return }
+    if u32.wrap(phase) != VIRTUAL_MENU_PHASE_CLICK {
+        try Viewing {}.put(ctx, player)
+        return
+    }
+    if not v.opened { return }
+    let Tag.Int(slot) = e.fields["slot"] else return
+    let Tag.Int(action) = e.fields["action"] else return
+    let Tag.Int(button_id) = e.fields["button"] else return
+    if slot < 0 or slot >= PAGE_SIZE + 9 or (action != 0 and action != 1) or button_id != 0 { return }
+    if let _ = e.fields.find("carried") { return }
     let world = try ctx.world_by_name(v.world.copy())
     var index = try Index.of(ctx, world)
     let i = find_grave(index, v.grave) else {
-        try ctx.inventory_close(Inventory { raw: v.menu })
+        try ctx.inventory_close_virtual(player, v.view)
         return
     }
     let cfg = try Config.get(ctx)
     let now = try ctx.server_tick()
     if not (try may_open(ctx, player, index.graves[i].copy(), cfg, now)) {
-        try ctx.inventory_close(Inventory { raw: v.menu })
+        try ctx.inventory_close_virtual(player, v.view)
         return
     }
-    _ = try sync_page_from_menu(ctx, v, mut index.graves[i])
     if slot < PAGE_SIZE {
-        // Shift-click or other non-cursor click on a grave item moves it into the player's
-        // inventory (unless they're holding something on the cursor).
-        if has_carried { return }
         let at = v.page * PAGE_SIZE + slot
         if at >= i32.wrap(index.graves[i].stacks.len()) { return }
         let bag = try ctx.player_inventory(player)
@@ -908,7 +880,7 @@ pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
                 let world_name = try ctx.world_name(world)
                 try destroy(ctx, world, world_name, mut index, i, some(player), true)
                 try store(ctx, world, index)
-                try ctx.inventory_close(Inventory { raw: v.menu })
+                try ctx.inventory_close_virtual(player, v.view)
                 return
             }
         } else if button == 3 {
@@ -926,70 +898,45 @@ pub fn menu_clicked(ctx: RegionCtx, e: Event) ! AbiError {
     if index.graves[i].stacks.is_empty() {
         try destroy(ctx, world, world_name, mut index, i, some(player), false)
         try store(ctx, world, index)
-        try ctx.inventory_close(Inventory { raw: v.menu })
+        try ctx.inventory_close_virtual(player, v.view)
         return
     }
     let pages = (i32.wrap(index.graves[i].stacks.len()) + PAGE_SIZE - 1) / PAGE_SIZE
     if v.page >= pages { v.page = pages - 1 }
     try store(ctx, world, index)
     try v.put(ctx, player)
-    try render(ctx, v, index.graves[i].copy(), world_name, now, cfg)
-}
-
-@on("container_close")
-pub fn menu_closed(ctx: RegionCtx, e: Event) ! AbiError {
-    let player = e.player("player") else return
-    let Tag.Long(raw) = e.fields["inventory"] else return
-    let v = try Viewing.of(ctx, player)
-    if v.menu != u64.wrap(raw) { return }
-    let world = try ctx.world_by_name(v.world.copy())
-    var index = try Index.of(ctx, world)
-    if let i = find_grave(index, v.grave) {
-        if try sync_page_from_menu(ctx, v, mut index.graves[i]) {
-            let world_name = try ctx.world_name(world)
-            if index.graves[i].stacks.is_empty() {
-                try destroy(ctx, world, world_name, mut index, i, some(player), false)
-            }
-            try store(ctx, world, index)
-        }
-    }
-    try Viewing {}.put(ctx, player)
+    try render(ctx, try ctx.inventory_edit_virtual(player, v.view), v, index.graves[i].copy(), world_name, now, cfg)
 }
 
 // Once a second, as the original's menu does: the open menu shown again with its grave as it is
 // now, closed once the grave's gone or the player may no longer open it.
 fn refresh_menu(ctx: RegionCtx, player: Player) ! AbiError {
     var v = try Viewing.of(ctx, player)
-    if v.menu == 0 { return }
+    if not v.opened { return }
     let world = try ctx.world_by_name(v.world.copy())
-    var index = try Index.of(ctx, world)
+    let index = try Index.of(ctx, world)
     let cfg = try Config.get(ctx)
     let now = try ctx.server_tick()
     let i = find_grave(index, v.grave) else {
-        if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
+        try ctx.inventory_close_virtual(player, v.view)
         return
     }
     if not (try may_open(ctx, player, index.graves[i].copy(), cfg, now)) {
-        if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
+        try ctx.inventory_close_virtual(player, v.view)
         return
     }
     let world_name = try ctx.world_name(world)
-    if try sync_page_from_menu(ctx, v, mut index.graves[i]) {
-        if index.graves[i].stacks.is_empty() {
-            try destroy(ctx, world, world_name, mut index, i, some(player), false)
-            try store(ctx, world, index)
-            if let err(_) = ctx.inventory_close(Inventory { raw: v.menu }) {}
-            return
-        }
-        try store(ctx, world, index)
+    let pages = (i32.wrap(index.graves[i].stacks.len()) + PAGE_SIZE - 1) / PAGE_SIZE
+    if pages > 0 and v.page >= pages {
+        v.page = pages - 1
+        try v.put(ctx, player)
     }
     if v.confirm != 0 and now - v.confirm > 5 * TICKS_PER_SECOND {
         v.confirm = 0
         try v.put(ctx, player)
     }
-    if let err(_) = render(ctx, v, index.graves[i].copy(), world_name, now, cfg) {
-        try Viewing {}.put(ctx, player)
-    }
+    let menu = try ctx.inventory_edit_virtual(player, v.view)
+    try render(ctx, menu, v, index.graves[i].copy(), world_name, now, cfg)
 }
 
 // --- the grave compass -----------------------------------------------------------------------
