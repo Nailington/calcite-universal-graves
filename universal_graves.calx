@@ -7,7 +7,7 @@ import std.nbt.{Tag}
 // barrier blocks with a head and text shown above them, protected for the owner for a while, and
 // taken back by clicking them.
 
-@plugin(id: "universal_graves", name: "Universal Graves", version: "0.5.0", api: "1.4")
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.5.1", api: "1.4")
 pub struct UniversalGraves {
     use_graves: UseGraves
     open_others: OpenOthers
@@ -509,8 +509,11 @@ fn head_item(g: Placed, protected: bool) -> Tag {
     if protected {
         item.insert(String("id"), Tag.String(String("minecraft:player_head")))
         var profile = LinkedMap<String, Tag>()
-        profile.insert(String("name"), Tag.String(g.owner_name.copy()))
-        profile.insert(String("id"), uuid_tag(g.owner_most, g.owner_least))
+        if (g.owner_most >> 12) & 15 == 3 {
+            profile.insert(String("name"), Tag.String(g.owner_name.copy()))
+        } else {
+            profile.insert(String("id"), uuid_tag(g.owner_most, g.owner_least))
+        }
         var components = LinkedMap<String, Tag>()
         components.insert(String("minecraft:profile"), Tag.Compound(profile))
         item.insert(String("components"), Tag.Compound(components))
