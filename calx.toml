@@ -1,6 +1,6 @@
 [package]
 name = "universal_graves"
-version = "0.5.1"
+version = "0.6.0"
 allow_unsafe_modules = ["calcite.abi"]
 
 [dependencies]

@@ -27,6 +27,8 @@ You can end the protection early with the menu's Remove Protection button or by 
 - `/graves all` lists everyone's graves, for operators, like the original's `/graves all`.
 - Creative operators can open any grave, as with the original's `universal_graves.can_open_others`.
 
+Graves save the XP represented by your level and progress bar, not the capped vanilla death drop. Taking the first item or using Take All returns that XP once, on top of any XP earned since respawning. Older graves retain only the amount originally saved. With no dropped items and no dropped XP, the plugin skips grave creation to avoid duplicating XP with `keepInventory`. This also skips a level-zero death with only a partial bar and no items.
+
 Graves never expire, which matches the original's default `breaking_time` of -1.
 
 ## Settings
@@ -52,7 +54,7 @@ Like the original, protection counts server ticks, so time doesn't pass while th
 ## Build
 
 > [!NOTE]
-> Requires upstream Calcite plugin API 1.4 or newer for tracked virtual menus. Built against upstream `acc7ed480` (SDK 1.5). No fork is required.
+> Requires upstream Calcite plugin API 1.6 or newer for `player_experience`. Built against upstream `29696a930` (SDK 1.7). No fork is required.
 
 You need that Calcite checkout next to this one at `../calcite`, a [Calx](https://calxlang.com) nightly and LLVM's `wasm-ld` on your PATH. On Windows the Calx toolchain ships `ld.lld.exe` but not `wasm-ld`; copying `ld.lld.exe` to `wasm-ld.exe` somewhere on your PATH works.
 

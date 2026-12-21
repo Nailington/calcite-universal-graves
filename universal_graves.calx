@@ -1,13 +1,13 @@
 import calcite.{AbiError, BlockPos, GlobalCtx, Inventory, LOG_LEVEL_WARN, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, Uuid, VIRTUAL_KIND_FAKE_ENTITY, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_OPENED, Vec3, VirtualObject, World}
-import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, save, session}
-import calcite.kit.{CommandInput, Delivery, Event, Nbt, Part, Text, To, arg_spec, arg_text, arg_value, command_spec, from_bytes, is_command, parser_of, reply, tell, to_bytes}
+import calcite.attrs.{Access, Owner, Priority, config, every, message, nbt, on, permission, plugin, save, session, task}
+import calcite.kit.{CommandInput, Delivery, Event, Nbt, Part, TaskOn, Text, To, arg_spec, arg_text, arg_value, command_spec, from_bytes, is_command, parser_of, reply, tell, to_bytes}
 import std.nbt.{Tag}
 
 // The plugin follows Universal Graves' behaviour with its default config (see README): graves are
 // barrier blocks with a head and text shown above them, protected for the owner for a while, and
 // taken back by clicking them.
 
-@plugin(id: "universal_graves", name: "Universal Graves", version: "0.5.1", api: "1.4")
+@plugin(id: "universal_graves", name: "Universal Graves", version: "0.6.0", api: "1.6")
 pub struct UniversalGraves {
     use_graves: UseGraves
     open_others: OpenOthers
@@ -26,6 +26,7 @@ pub struct UniversalGraves {
     broken: Broken
     viewing: Viewing
     menu_event: MenuEvent
+    menu_tick: MenuTick
     commands: Commands
 }
 
@@ -284,11 +285,13 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     let player = event.player("player") else return
     let pos = event.get<BlockPos>("pos") else return
     let stacks = event.get<List<Stack>>("drops") else return
-    let xp = event.get<i32>("xp") ?? 0
-    if stacks.is_empty() and xp <= 0 { return }
+    let dropped_xp = event.get<i32>("xp") ?? 0
+    if stacks.is_empty() and dropped_xp <= 0 { return }
     if not (try UseGraves.check(ctx, player)) { return }
     let cfg = try Config.get(ctx)
     if cfg.player_grave_limit == 0 { return }
+    let balance = try ctx.player_experience(player)
+    let xp = experience_points(balance.level, balance.progress)
     let at = try ctx.player_location(player)
     let world = World { raw: at.world }
     let world_name = try ctx.world_name(world)
@@ -328,11 +331,31 @@ pub fn died(ctx: RegionCtx, event: Event) ! AbiError {
     last.pending = true
     try last.put(ctx, player)
     try ctx.event_set_field("drops", to_bytes(Tag.List([])))
-    if xp > 0 { try ctx.event_set_field("xp", to_bytes(Tag.Int(0))) }
+    if dropped_xp > 0 { try ctx.event_set_field("xp", to_bytes(Tag.Int(0))) }
     try tell(ctx, player, Text.parse("<white>Created grave at <yellow>{position(spot)}</yellow> (<gray>{world_title(world_name)}</gray>)"))
 }
 
 // --- taking and breaking ---------------------------------------------------------------------
+
+fn experience_points(level: i32, progress: f32) -> i32 {
+    let levels = i64(level.max(0).min(22000))
+    let base = if levels >= 30 {
+        1395 + (levels - 30) * (224 + 9 * (levels - 31)) / 2
+    } else if levels >= 15 {
+        315 + (levels - 15) * (74 + 5 * (levels - 16)) / 2
+    } else {
+        levels * (levels + 6)
+    }
+    let width = if levels >= 30 { 112 + 9 * (levels - 30) } else if levels >= 15 { 37 + 5 * (levels - 15) } else { 7 + 2 * levels }
+    let partial = i64.saturate((f64(progress) * f64.nearest(width) + 0.5).floor())
+    return i32.wrap((base + partial.max(0).min(width - 1)).min(2147483647))
+}
+
+fn claim_experience(ctx: RegionCtx, player: Player, grave: mut Placed) ! AbiError {
+    if grave.xp <= 0 { return }
+    try ctx.player_give_experience(player, grave.xp)
+    grave.xp = 0
+}
 
 fn sneaking(ctx: RegionCtx, player: Player) -> bool ! AbiError {
     let snap = try ctx.entity_snapshot(try ctx.player_entity(player))
@@ -381,10 +404,7 @@ fn slot_for(ctx: RegionCtx, inventory: Inventory, stack: Tag, taken: List<bool>)
 // As the original's `quickEquip`: every stack the player has room for goes back to them. Returns
 // how many stacks are left.
 fn take(ctx: RegionCtx, player: Player, g: mut Placed) -> usize ! AbiError {
-    if g.xp > 0 {
-        try ctx.player_give_experience(player, g.xp)
-        g.xp = 0
-    }
+    try claim_experience(ctx, player, mut g)
     let inventory = try ctx.player_inventory(player)
     var taken = List<bool>()
     for _ in 0..41 { taken.push(false) }
@@ -691,13 +711,6 @@ fn upkeep_failed(ctx: RegionCtx, player: Player, what: str, e: AbiError) {
 
 // Compass upkeep never stops the rest of a refresh from saving.
 fn compasses(ctx: RegionCtx, player: Player, world_name: String, index: Index) {
-    if let err(e) = refresh_menu(ctx, player) {
-        if e.name() == "stale_handle" {
-            let empty = Viewing {}
-            if let err(_) = empty.put(ctx, player) {}
-        }
-        upkeep_failed(ctx, player, "refreshing the menu", e)
-    }
     if let err(e) = give_compass(ctx, player, world_name.copy(), index) { upkeep_failed(ctx, player, "giving the compass", e) }
     if let err(e) = drop_stale_compasses(ctx, player, world_name, index) { upkeep_failed(ctx, player, "compass upkeep", e) }
 }
@@ -836,8 +849,10 @@ pub fn menu_event(ctx: RegionCtx, e: Event) ! AbiError {
     var v = try Viewing.of(ctx, player)
     if v.view == 0 or v.view != view { return }
     if u32.wrap(phase) == VIRTUAL_MENU_PHASE_OPENED {
+        if v.opened { return }
         v.opened = true
         try v.put(ctx, player)
+        try schedule_menu(ctx, player, view)
         return
     }
     if u32.wrap(phase) != VIRTUAL_MENU_PHASE_CLICK {
@@ -869,6 +884,7 @@ pub fn menu_event(ctx: RegionCtx, e: Event) ! AbiError {
         let free = try free_slot(ctx, bag) else return
         let stack = index.graves[i].stacks.remove(usize.wrap(at))
         try ctx.inventory_set(bag, free, to_bytes(stack.item))
+        try claim_experience(ctx, player, mut index.graves[i])
     } else {
         let button = slot - PAGE_SIZE
         if button == 2 {
@@ -911,11 +927,29 @@ pub fn menu_event(ctx: RegionCtx, e: Event) ! AbiError {
     try render(ctx, try ctx.inventory_edit_virtual(player, v.view), v, index.graves[i].copy(), world_name, now, cfg)
 }
 
-// Once a second, as the original's menu does: the open menu shown again with its grave as it is
-// now, closed once the grave's gone or the player may no longer open it.
-fn refresh_menu(ctx: RegionCtx, player: Player) ! AbiError {
+fn schedule_menu(ctx: RegionCtx, player: Player, view: i64) ! AbiError {
+    let data = to_bytes(Tag.LongArray([i64.wrap(player.raw), view]))
+    _ = try MenuTick.after(ctx, TaskOn.Player(player), 20, 0, data)
+}
+
+@task
+pub fn menu_tick(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let Tag.LongArray(data) = try from_bytes(captures) else return
+    if data.len() != 2 { return }
+    let player = Player { raw: u64.wrap(data[0]) }
     var v = try Viewing.of(ctx, player)
-    if not v.opened { return }
+    if not v.opened or v.view != data[1] { return }
+    if let err(e) = refresh_menu(ctx, player, mut v) {
+        if e.name() == "stale_handle" {
+            try Viewing {}.put(ctx, player)
+            return
+        }
+        upkeep_failed(ctx, player, "refreshing the menu", e)
+    }
+    try schedule_menu(ctx, player, v.view)
+}
+
+fn refresh_menu(ctx: RegionCtx, player: Player, v: mut Viewing) ! AbiError {
     let world = try ctx.world_by_name(v.world.copy())
     let index = try Index.of(ctx, world)
     let cfg = try Config.get(ctx)
