@@ -1,4 +1,29 @@
 id = "universal_graves"
+name = "Universal Graves"
 version = "0.6.0"
 api_version = "1.6"
 capabilities = ["commands", "events", "persistence", "virtual", "world_write"]
+
+[directory]
+summary = "Your gear and XP stay in a grave when you die. A compass leads you back when you respawn. No client mod required."
+category = "gameplay"
+tags = ["graves", "death", "survival", "inventory", "xp"]
+homepage = "https://github.com/Nailington/calcite-universal-graves"
+source = "https://github.com/Nailington/calcite-universal-graves"
+issues = "https://github.com/Nailington/calcite-universal-graves/issues"
+license = "LGPL-3.0-only"
+description_file = "assets/description.md"
+commands = ["/graves", "/graves all", "/graves unprotect <number>"]
+
+[directory.port]
+upstream = "Universal Graves"
+project_page = "https://modrinth.com/mod/universal-graves"
+authors = ["Patbox"]
+maintainers = ["Nailington"]
+license_or_permission = "LGPL-3.0-only"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "0.1.0"
+players = "no_client_install"

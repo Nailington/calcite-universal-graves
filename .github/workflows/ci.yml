@@ -1,0 +1,112 @@
+name: Plugin CI
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PLUGIN: universal_graves
+  MANIFEST: universal_graves.toml
+  SDK: 29696a930bed21ba614c9f29d88fec2ebcaa7237
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plugin
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ellipog/calcite
+          ref: ${{ env.SDK }}
+          path: calcite
+          sparse-checkout: plugins/sdk
+          persist-credentials: false
+      - name: Install pinned Calx and LLVM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive=calx-0.1.0-nightly.202612162121-linux-x64.tar.gz
+          gh release download v0.1.0-nightly.202612162121 -R ellipog/calx -p "$archive"
+          echo "5a7b3f78e156428f9a1936e7ff9a771baf5606fe0f9fab34b4b82dea0a401eb1  $archive" | sha256sum -c -
+          tar xzf "$archive"
+          echo "$PWD/calx/bin" >> "$GITHUB_PATH"
+          if ! test -x /usr/lib/llvm-18/bin/wasm-ld; then
+            sudo apt-get update
+            sudo apt-get install -y clang-18 lld-18
+          fi
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Check manifest and release tag
+        working-directory: plugin
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          manifest = tomllib.loads(Path(os.environ["MANIFEST"]).read_text())
+          package = tomllib.loads(Path("calx.toml").read_text())["package"]
+          assert manifest["id"] == package["name"] == os.environ["PLUGIN"]
+          assert manifest["version"] == package["version"]
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              assert os.environ["GITHUB_REF_NAME"] == "v" + manifest["version"]
+          PY
+      - name: Check formatting and build WebAssembly
+        working-directory: plugin
+        run: |
+          set -euo pipefail
+          calx fmt --check *.calx
+          mkdir ../dist
+          calx build --target wasm32 --release "$PLUGIN.calx" -o "../dist/$PLUGIN.wasm"
+          node -e "new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))" "../dist/$PLUGIN.wasm"
+          cp "$MANIFEST" "../dist/$PLUGIN.toml"
+      - name: Pack directory bundle and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download nightly-2026-12-21 -R ellipog/calcite -p calcite-linux-x64.tar.gz
+          echo '00d1b882619371fb939f0e39661bea3647dc868138051477f3f04bb576d16d2d  calcite-linux-x64.tar.gz' | sha256sum -c -
+          mkdir runtime package
+          tar -xzf calcite-linux-x64.tar.gz -C runtime
+          cp "dist/$PLUGIN.wasm" package/plugin.wasm
+          cp "plugin/$MANIFEST" package/plugin.toml
+          cp -r plugin/assets package/
+          runtime/calcite/calcite --pack-plugin package
+          unzip -t package.calcite
+          mv package.calcite "dist/$PLUGIN.calcite"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("plugin/calx.toml","rb"))["package"]["version"])')
+          zip -qr "dist/universal-graves-v$version-source.zip" plugin calcite/plugins/sdk calcite/plugins/LICENSE -x 'plugin/.git/*'
+      - name: Checksum release files
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
