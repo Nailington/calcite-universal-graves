@@ -1,0 +1,45 @@
+name: Submit Graves to Studio
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Graves release tag (for example v0.6.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  submit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: studio
+    concurrency: graves-studio
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Download the released bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -p universal_graves.calcite
+          digest=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.name == "universal_graves.calcite") | .digest')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "${digest#sha256:}  universal_graves.calcite" | sha256sum -c -
+      - name: Submit to Calcite for review
+        env:
+          CALCITE_CREATOR_KEY: ${{ secrets.CALCITE_CREATOR_KEY }}
+        run: python3 -I .github/publish.py

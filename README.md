@@ -78,6 +78,12 @@ calx build --target wasm32 --release universal_graves.calx
 
 Or download `universal_graves.wasm` and `universal_graves.toml` from the [releases page](https://github.com/Nailington/calcite-universal-graves/releases).
 
+## Releases
+
+Pushes and pull requests build the WASM and directory bundle. To release, update the version in both manifests and push the matching tag, for example `v0.6.1`. GitHub Actions publishes the files and checksums, then submits the same `.calcite` file to the [Studio project](https://calcitemc.com/plugins/studio/project?id=universal_graves) for review.
+
+The publisher needs a Creator Studio key stored as the GitHub environment secret `studio / CALCITE_CREATOR_KEY`. Only the submission step receives it. To retry an existing GitHub release, run **Submit Graves to Studio** from main with its tag. The workflow won't replace an existing Studio version.
+
 ## Install
 
 Copy `universal_graves.wasm` and `universal_graves.toml` into the server's `plugins/` folder, add this to `plugins/capabilities.toml` and restart:

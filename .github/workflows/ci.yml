@@ -110,3 +110,11 @@ jobs:
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+
+  studio:
+    needs: release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/studio.yml
+    with:
+      tag: ${{ github.ref_name }}
