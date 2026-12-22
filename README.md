@@ -1,7 +1,7 @@
 # Universal Graves for Calcite (unofficial port)
 
 > [!IMPORTANT]
-> This is an unofficial port of [Universal Graves](https://github.com/Patbox/UniversalGraves), a server-side Fabric mod by Patbox and contributors, to the [Calcite](https://github.com/ellipog/calcite) Minecraft server. The original is Fabric-only and licensed under the [GNU LGPL v3.0](https://github.com/Patbox/UniversalGraves/blob/main/LICENSE). This plugin is written in Calx, compiled to WebAssembly, and aims to behave like the original with its default settings. It contains no upstream code or assets, and Patbox hasn't endorsed it. For the original mod, see [Modrinth](https://modrinth.com/mod/universal-graves) or its GitHub releases.
+> This is an unofficial Calcite port of [Universal Graves](https://github.com/Patbox/UniversalGraves), the server-side Fabric mod by Patbox and contributors. The port runs as a Calx WebAssembly plugin. Patbox hasn't endorsed it. For the original Fabric mod, see [Modrinth](https://modrinth.com/mod/universal-graves).
 
 Players don't need a client mod, and the server needs no external database.
 
@@ -51,12 +51,25 @@ give_death_compass = true
 
 Like the original, protection counts server ticks, so time doesn't pass while the server is off.
 
+## License
+
+The Calcite port and the original Fabric mod both use the GNU Lesser General Public License, version 3 only (`LGPL-3.0-only`). See [LICENSE](LICENSE), the incorporated [GPLv3 terms](COPYING) and [NOTICE](NOTICE) for credits and changes.
+
+Each [release](https://github.com/Nailington/calcite-universal-graves/releases) includes a `universal-graves-<tag>-source.zip` with the matching plugin source, build instructions and license notices. Use the README in that archive when building an older version.
+
 ## Build
 
 > [!NOTE]
 > Requires upstream Calcite plugin API 1.6 or newer for `player_experience`. Built against upstream `29696a930` (SDK 1.7). No fork is required.
 
 You need that Calcite checkout next to this one at `../calcite`, a [Calx](https://calxlang.com) nightly and LLVM's `wasm-ld` on your PATH. On Windows the Calx toolchain ships `ld.lld.exe` but not `wasm-ld`; copying `ld.lld.exe` to `wasm-ld.exe` somewhere on your PATH works.
+
+For v0.6.0, run these commands from the plugin directory if you don't already have the matching SDK at `../calcite`:
+
+```sh
+git clone https://github.com/ellipog/calcite.git ../calcite
+git -C ../calcite checkout --detach 29696a930bed21ba614c9f29d88fec2ebcaa7237
+```
 
 ```sh
 calx fmt --check universal_graves.calx
